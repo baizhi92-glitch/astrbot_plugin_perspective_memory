@@ -1,0 +1,19 @@
+--- a/main.py
++++ b/main.py
+@@ -3205,6 +3205,16 @@ class AutonomousCompanion(Star):
+ 
+     def memory_bridge(self, event):
+         event.state["memory_provider"] = ""
++        # 爱：天空覆层的观测者：只连接当前会话已启用的插件，不合并多个记忆来源。
++        for meta in self.context.get_all_stars():
++            if meta.name != "astrbot_plugin_perspective_memory" or not meta.activated:
++                continue
++            if event.plugins_name is not None and meta.name not in event.plugins_name:
++                continue
++            memory = getattr(meta.star_cls, "perspective_memory", None)
++            if callable(getattr(memory, "for_conversation", None)):
++                event.state["memory_provider"] = "爱：天空覆层的观测者"
++                return memory.for_conversation(event.cid)
+         if self.config.get("livingmemory_integration", True):
+             for meta in self.context.get_all_stars():
+                 # 按插件身份认，不按目录名认：解压出来的文件夹可能叫别的名字。

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>爱：天空覆层的观测者 · 记忆控制台</title>
+    <script>
+      // Paint the saved appearance before loading CSS. data-theme belongs to AstrBot.
+      const panelThemeKey = "perspective-memory-panel-theme";
+      try {
+        const saved = localStorage.getItem(panelThemeKey);
+        if (saved === "dark" || saved === "light") document.documentElement.dataset.panelTheme = saved;
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="memory.css?v=50" />
+    <link rel="stylesheet" href="graph.css?v=48" />
+  </head>
+  <body>
+    <header id="top">
+      <div class="brand"></div>
+      <div id="scope">
+        <label id="who"><select id="persona" aria-label="选择人格"></select></label>
+        <label id="where"><select id="ref" aria-label="筛选会话"></select></label>
+      </div>
+      <div id="actions">
+        <span id="sync" role="status"></span>
+        <button type="button" id="themeSwitch" role="switch" aria-label="夜间模式" aria-checked="false" hidden></button>
+        <div id="commands"></div>
+      </div>
+    </header>
+    <div id="shell">
+      <aside id="side" aria-label="导航" tabindex="-1">
+        <nav id="nav"></nav>
+        <div id="night"></div>
+      </aside>
+      <button id="mask" aria-label="收起导航" data-action="menu" tabindex="-1"></button>
+      <main>
+        <div id="body">
+          <div id="heading"></div>
+          <section id="tools" aria-label="筛选与排序"></section>
+          <div id="selection"></div>
+          <section id="list" aria-label="工作区"></section>
+          <footer id="pager"></footer>
+        </div>
+      </main>
+    </div>
+    <dialog id="drawer" aria-labelledby="drawerTitle"></dialog>
+    <dialog id="confirm" aria-labelledby="question"></dialog>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <script src="/api/plugin/page/bridge-sdk.js"></script>
+    <script src="lucide.js"></script>
+    <script src="brain.js?v=48"></script>
+    <script src="graph.js?v=48"></script>
+    <script src="living.js?v=50"></script>
+    <script src="import.js?v=50"></script>
+    <script src="memory.js?v=50"></script>
+  </body>
+</html>

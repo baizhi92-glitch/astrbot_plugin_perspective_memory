@@ -1,0 +1,11 @@
+name: astrbot_plugin_perspective_memory
+display_name: 爱：天空覆层的观测者
+author: local
+version: 2.8.0
+desc: 第一人称记忆与印象、LivingMemory 与 Memory Companion 迁移、记忆图谱与真实注入可视化。
+astrbot_version: ">=4.30.4"
+views:
+  - name: perspective
+    target: plugin_page
+    title: 爱：天空覆层的观测者
+    description: 人格记忆图谱、多方印象、原话溯源、核心记忆与实际注入面板
