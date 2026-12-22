@@ -183,8 +183,42 @@ class CompanionMigration(unittest.TestCase):
         report = self.import_rows()
         self.assertEqual(report["written"], 1)
         self.assertEqual(report["skipped"], len(invalid) + 1)
-        self.assertEqual(report["core"], 1)
-        self.assertTrue(self.store.listing()[0][0]["is_core"])
+        self.assertEqual(report["core"], 0)
+        imported = self.store.listing()[0][0]
+        self.assertFalse(imported["is_core"])
+        self.assertEqual(imported["core_policy"], "auto")
+
+    def test_legacy_pinned_summary_uses_current_core_threshold(self):
+        summary = dict(
+            BASE,
+            id="summary",
+            memory_type="conversation_summary",
+            durability="pinned",
+            importance=0.99,
+            confidence=0.99,
+            metadata={"core_memory": True, "persona_id": P[0]},
+        )
+        report = self.import_rows(source="jsonl", file=portable(summary))
+        self.assertEqual((report["written"], report["core"]), (1, 0))
+        imported = self.store.listing()[0][0]
+        self.assertEqual(imported["kind"], "summary")
+        self.assertFalse(imported["is_core"])
+        self.assertEqual(imported["core_policy"], "auto")
+
+    def test_explicit_legacy_core_must_pass_current_threshold(self):
+        item = dict(
+            BASE,
+            id="important-preference",
+            memory_type="user_preference",
+            importance=0.9,
+            confidence=0.9,
+            metadata={"core_memory": True, "persona_id": P[0]},
+        )
+        report = self.import_rows(source="jsonl", file=portable(item))
+        self.assertEqual((report["written"], report["core"]), (1, 1))
+        imported = self.store.listing()[0][0]
+        self.assertTrue(imported["is_core"])
+        self.assertEqual(imported["core_policy"], "auto")
 
     def test_portable_and_archived(self):
         record = dict(BASE)
@@ -228,7 +262,7 @@ class CompanionMigration(unittest.TestCase):
         block = dict(BASE, id="core", memory_type="core_memory", source_plugin="memory_companion_core_auto",
                      metadata={"core_source_refs":[{"id":"old-1"}], "target_id":"abc", "core_scope":"private"})
         preview = self.call(source="jsonl", file=portable(block, BASE))
-        self.assertEqual((preview["core"], preview["accepted"]), (1, 1))
+        self.assertEqual((preview["core"], preview["accepted"]), (0, 1))
         for source in [dict(BASE, validity_status="archived"), dict(BASE, content="已经改口了"),
                        dict(BASE, metadata={"expires_at":"2020-02-03"}),
                        dict(BASE, metadata={"profile_state":"superseded"}),

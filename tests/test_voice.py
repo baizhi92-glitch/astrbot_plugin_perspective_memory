@@ -30,6 +30,8 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("我的人格设定", ctx.system_prompt)
             self.assertIn("人格专用标记", ctx.system_prompt)
             if ctx.calls == 1:
+                self.assertIn("普通记忆的写法", ctx.system_prompt)
+                self.assertIn("不能只是把 claim 改写一遍", ctx.system_prompt)
                 return json.dumps({"memories": [
                     record(user, kind="preference", subject="《月夜》", slot="", tags=["灯"],
                            claim=fact, narrative=note),

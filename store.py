@@ -115,6 +115,15 @@ class MemoryStore(Ledger):
           source_key TEXT PRIMARY KEY, content_key TEXT UNIQUE NOT NULL,
           memory_id TEXT NOT NULL, imported_at REAL NOT NULL
         );
+        -- Usage-only ledger for the plugin's own model calls. Prompts and chat
+        -- content are intentionally never stored here.
+        CREATE TABLE IF NOT EXISTS model_usage(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+          input_other INTEGER, input_cached INTEGER, output INTEGER,
+          created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_usage_time ON model_usage(created_at DESC);
         """)
 
         # Support databases from the early local preview without rewriting history.
@@ -960,6 +969,78 @@ class MemoryStore(Ledger):
                         "SELECT COUNT(*) FROM opinions WHERE status='active' AND is_core=1"
                     ).fetchone()[0]
                 ),
+            }
+
+    def record_model_usage(
+        self,
+        kind: str,
+        model: str,
+        status: str,
+        input_other: int | None = None,
+        input_cached: int | None = None,
+        output: int | None = None,
+    ) -> None:
+        """Keep bounded usage metadata only; never persist prompts or responses."""
+        with self._lock:
+            self.db.execute(
+                """INSERT INTO model_usage(
+                     kind,model,status,input_other,input_cached,output,created_at
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    str(kind)[:32],
+                    str(model or "未知模型")[:120],
+                    str(status)[:16],
+                    input_other,
+                    input_cached,
+                    output,
+                    time.time(),
+                ),
+            )
+            # Keep enough history for recent inspection without unbounded growth.
+            self.db.execute(
+                "DELETE FROM model_usage WHERE id NOT IN "
+                "(SELECT id FROM model_usage ORDER BY id DESC LIMIT 1000)"
+            )
+
+    def model_usage_summary(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            def summarize(since: float) -> dict[str, int]:
+                row = self.db.execute(
+                    """SELECT COUNT(*) AS calls,
+                              COUNT(input_other) AS reported_calls,
+                              COALESCE(SUM(input_other),0) AS input_other,
+                              COALESCE(SUM(input_cached),0) AS input_cached,
+                              COALESCE(SUM(output),0) AS output
+                       FROM model_usage WHERE created_at>=?""",
+                    (since,),
+                ).fetchone()
+                input_other = int(row["input_other"] or 0)
+                input_cached = int(row["input_cached"] or 0)
+                output = int(row["output"] or 0)
+                return {
+                    "calls": int(row["calls"] or 0),
+                    "reported_calls": int(row["reported_calls"] or 0),
+                    "unknown_calls": max(
+                        0, int(row["calls"] or 0) - int(row["reported_calls"] or 0)
+                    ),
+                    "input_other": input_other,
+                    "input_cached": input_cached,
+                    "output": output,
+                    "total": input_other + input_cached + output,
+                }
+
+            recent = [
+                dict(row)
+                for row in self.db.execute(
+                    """SELECT kind,model,status,input_other,input_cached,output,created_at
+                       FROM model_usage ORDER BY id DESC LIMIT 30"""
+                )
+            ]
+            return {
+                "last_24h": summarize(now - 24 * 60 * 60),
+                "last_7d": summarize(now - 7 * 24 * 60 * 60),
+                "recent": recent,
             }
 
     def mark_accessed(self, memory_ids):

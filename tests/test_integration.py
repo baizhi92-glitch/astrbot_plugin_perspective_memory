@@ -262,6 +262,14 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({o["topic_ref"] for o in opinions}), 1)
         self.assertEqual(len({o["speaker_ref"] for o in opinions}), 3)
         self.assertEqual({o["kind"] for o in opinions}, {"self_view", "other_view"})
+        by_id = {e["id"]: e for e in episodes}
+        for opinion in opinions:
+            source = by_id[opinion["evidence_id"]]
+            self.assertEqual(opinion["evidence_preview"], source["content"])
+            self.assertEqual(
+                opinion["evidence_speaker_name"],
+                "她" if source["role"] == "assistant" else source["speaker_name"],
+            )
         self.assertEqual(
             {o["viewpoint_label"] for o in opinions if o["kind"] == "other_view"},
             {"虚构名字 · lice", "虚构名字 · bob"},
@@ -892,6 +900,10 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
 
 
 class SchemaTests(unittest.TestCase):
+    def test_default_memory_schedule_batches_less_often(self):
+        self.assertEqual(main.DEFAULTS["memory_turns"], 20)
+        self.assertEqual(main.DEFAULTS["memory_idle_minutes"], 240)
+
     def test_parse_strict(self):
         self.assertEqual(parse_updates('```json\n{"updates":[]}\n```'), [])
         for value in ["{}", "not json", '{"updates":null}', '[{"updates":[]}]']:

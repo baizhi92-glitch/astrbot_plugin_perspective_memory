@@ -15,7 +15,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .ledger import KINDS, SCOPE, encode
+from .ledger import KINDS, SCOPE, automatic_core, encode
 from .reflection import boundary
 
 PLUGIN = "astrbot_plugin_memory_companion"
@@ -351,8 +351,12 @@ def _convert(row, now, records, *target):
             if evidence_limit:
                 until = min(evidence_limit, until or evidence_limit)
     kind = KINDS_MAP.get(old_kind, old_kind if old_kind in KINDS else "fact")
-    core = (old_kind == "core_memory" or meta.get("core_memory") is True
-            or row.get("durability") == "pinned" or meta.get("durability") == "pinned")
+    source_core = (
+        old_kind == "core_memory"
+        or meta.get("core_memory") is True
+        or row.get("durability") == "pinned"
+        or meta.get("durability") == "pinned"
+    )
     if old_kind == "core_memory" and meta.get("core_kind") == "preference":
         kind = "preference"
     topics = meta.get("topics") if isinstance(meta.get("topics"), list) else []
@@ -376,7 +380,9 @@ def _convert(row, now, records, *target):
     # v1 portable archives sometimes omit validity/expiry/sensitivity. Keep
     # these in the archive until reviewed; never guess that they are active.
     archived = not (row.get("validity_status") or meta.get("validity_status"))
-    policy = "pinned" if core else "excluded"
+    # Apply this plugin's core threshold to legacy core markers instead of
+    # importing them as permanently pinned records.
+    policy = "auto" if source_core else "excluded"
     narrative = _str(meta.get("persona_summary"), 4000) if kind == "summary" else ""
     if "我" not in narrative or len(narrative) > 600:
         narrative = ""
@@ -388,11 +394,15 @@ def _convert(row, now, records, *target):
         importance=_score(row.get("importance", .5)),
         state="open", event_date="",
         expires_at=datetime.fromtimestamp(until - .001).date().isoformat() if until else "",
-        import_until=until, import_mode=mode, is_core=core, core_policy=policy,
+        import_until=until, import_mode=mode, is_core=False, core_policy=policy,
         status="archived" if archived else "active",
         reason=f"我会牢牢记住你 · {old_kind} · 导入资料，非聊天原话"
         + (" · 缺少有效状态，已归档待核对" if archived else ""),
         origin="memory_companion", created_at=created, observed_at=observed,
+        evidence_ids=[],
+    )
+    record["is_core"] = bool(
+        record["status"] == "active" and automatic_core(record)
     )
     return {
         "record": record, "source": f"原记录：{content}" + (f"\n旧库依据：{evidence}" if evidence else ""),

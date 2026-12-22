@@ -439,6 +439,7 @@ function row(m, reasons = []) {
    .map((k) => token(reviewLabels[k], "flag"))
    .join("")}</span>
  <span class="claim">${esc(m.narrative || m.claim)}</span>
+ ${view && m.evidence_preview ? `<span class="evidence-preview"><small>原话片段 · ${esc(m.evidence_speaker_name || "对话方")}</small><span>“${esc(m.evidence_preview)}”</span><small>点击查看 ${m.evidence_ids.length} 条完整依据</small></span>` : ""}
  <small><span title="记录时间 ${esc(date)}">${esc(m.event_date || date.split(" ")[0].replaceAll("/", "-"))}</span><span>${m.evidence_ids.length} 条依据</span>${facts
    .slice(0, 3)
    .map((t) => `<span class="meta-tag">#${esc(t)}</span>`)
@@ -1278,6 +1279,23 @@ function diagnosis() {
  <label class="wide">问题<textarea name="q" rows="3" maxlength="1000" required></textarea></label>
  <div class="actions wide"><button class="plain-cta" ${scoped(state.people).length ? "" : "disabled"}>${icon("search")}试检索</button>${btn("rules", "sliders-horizontal", "检索与注入", "", true)}${token(external ? "已启用外部服务" : "本地检索")}</div></form><div id="matches"></div>`;
 }
+function modelUsagePanel() {
+  const usage = state.model_usage || {};
+  const periods = [
+    ["最近 24 小时", usage.last_24h || {}],
+    ["最近 7 天", usage.last_7d || {}],
+  ];
+  const metric = (label, row) => `<article class="usage-metric"><small>${label}</small><strong>${fmt(row.total || 0)} <em>tokens</em></strong><span>调用 ${fmt(row.calls || 0)} · 已回报 ${fmt(row.reported_calls || 0)}${row.unknown_calls ? ` · 未回报 ${fmt(row.unknown_calls)}` : ""}</span><div>输入 ${fmt((row.input_other || 0) + (row.input_cached || 0))} <i>·</i> 缓存 ${fmt(row.input_cached || 0)} <i>·</i> 输出 ${fmt(row.output || 0)}</div></article>`;
+  const labels = { memory: "普通记忆整理", impressions: "夜间印象整理", legacy_memory: "旧记忆补整理" };
+  const recent = (usage.recent || []).map((row) => {
+    const reported = row.input_other != null && row.output != null;
+    const detail = reported
+      ? `总计 ${fmt(row.input_other + (row.input_cached || 0) + row.output)} · 输入 ${fmt(row.input_other + (row.input_cached || 0))} · 输出 ${fmt(row.output)}`
+      : row.status === "success" ? "模型未回报 token 用量" : "调用失败 · token 用量未知";
+    return `<article class="usage-entry"><div><b>${esc(labels[row.kind] || row.kind || "模型调用")}</b><small>${dt(row.created_at)} · ${esc(row.model || "未知模型")}</small></div><span class="usage-value${reported ? "" : " unknown"}">${detail}</span></article>`;
+  }).join("");
+  return `<div class="model-usage"><header><div><h3>${icon("database")}插件模型用量</h3><p>仅统计本插件发起、且模型返回的实际 token 用量。</p></div>${btn("refresh", "refresh-cw", "刷新用量", "", true)}</header><div class="usage-metrics">${periods.map(([label, row]) => metric(label, row)).join("")}</div><section class="usage-recent"><h4>最近调用</h4>${recent || `<p class="usage-empty">尚无记录。开始记忆整理后，这里会显示调用时间、模型与 token 用量。</p>`}</section><p class="usage-note">统计从此版本启用后开始，保留最近 1000 次记录。失败或模型未回报用量的请求会单独标出，不会估算；可选向量/重排服务当前不提供可读取的 token 账单，因此不计入上方合计。</p></div>`;
+}
 function settingsForm() {
   const s = state.settings;
   const active = scoped(Object.values(state.activity));
@@ -1317,7 +1335,7 @@ ${numeric("hour", "每日整点（本地时间）", 0, 23)}<p class="feedback">�
  </section><div class="actions wide"><button class="primary">${icon("save")}保存设置</button>${btn("refresh", "undo-2", "撤销更改", "", true)}
  ${legacy ? btn("legacy", "history", "补整理旧记录 · " + legacy, "", true) : ""}
  ${s.embedding_provider ? btn("index", "database", "补建索引 · " + state.stats.indexed, "", true) : ""}</div>
- <section class="wide history-log" data-settings="history"><h3>普通记忆 · 各会话最近一次</h3>${
+ <section class="wide history-log" data-settings="history">${modelUsagePanel()}<h3>普通记忆 · 各会话最近一次</h3>${
    scoped(state.memory_runs || [])
      .map(
        (r) =>

@@ -590,6 +590,28 @@ class MemoryStoreOfflineTests(unittest.TestCase):
             ([], 1),
         )
 
+    def test_model_usage_summary_separates_reported_tokens_from_unknown_calls(self):
+        self.store.record_model_usage("memory", "model-a", "success", 10, 2, 3)
+        self.store.record_model_usage("impressions", "model-b", "success")
+        self.store.record_model_usage("memory", "model-b", "failed")
+
+        summary = self.store.model_usage_summary()
+
+        self.assertEqual(
+            summary["last_24h"],
+            {
+                "calls": 3,
+                "reported_calls": 1,
+                "unknown_calls": 2,
+                "input_other": 10,
+                "input_cached": 2,
+                "output": 3,
+                "total": 15,
+            },
+        )
+        self.assertEqual(summary["last_7d"]["total"], 15)
+        self.assertEqual([row["status"] for row in summary["recent"]], ["failed", "success", "success"])
+
 
 if __name__ == "__main__":
     unittest.main()

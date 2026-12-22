@@ -47,8 +47,8 @@ DEFAULTS = {
     "night": True,
     "hour": 3,
     "auto_memory": True,
-    "memory_turns": 10,
-    "memory_idle_minutes": 60,
+    "memory_turns": 20,
+    "memory_idle_minutes": 240,
     "forget_days": 180,
     "share_self": False,
     "share_other": False,
@@ -174,7 +174,7 @@ class PerspectiveBridge:
         )
 
 
-@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.8.0")
+@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.8.2")
 class PerspectiveMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
@@ -255,6 +255,81 @@ class PerspectiveMemoryPlugin(Star):
             if prompt else "\n没有提供额外人设，沿用我在本批 assistant 原话中的语气，不推断身份。\n"
         )
         return background + VOICE + "\n仅按前文 JSON 契约输出，证据和会话隔离规则优先。"
+
+    async def _model_label(self, provider_id: str) -> str:
+        """Resolve a display-only model label without letting lookup failures leak."""
+        fallback = str(provider_id or "未知模型")
+        try:
+            getter = getattr(self.context, "get_provider_by_id", None)
+            if not getter:
+                return fallback[:120]
+            provider = getter(provider_id)
+            if asyncio.iscoroutine(provider):
+                provider = await provider
+            meta = provider.meta() if provider and callable(getattr(provider, "meta", None)) else None
+            model = getattr(meta, "model", None) if meta else None
+            provider_type = getattr(meta, "type", None) if meta else None
+            label = str(model or fallback)
+            if provider_type and provider_type not in label:
+                label = f"{label} · {provider_type}"
+            return label[:120]
+        except Exception:  # noqa: BLE001 - telemetry must never block memory work
+            return fallback[:120]
+
+    @staticmethod
+    def _usage_numbers(response):
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return None, None, None
+
+        def value(*keys):
+            for key in keys:
+                raw = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+                if type(raw) is int and raw >= 0:
+                    return raw
+            return None
+
+        input_other = value("input_other", "prompt_tokens", "input_tokens")
+        input_cached = value("input_cached", "cached_tokens")
+        output = value("output", "completion_tokens", "output_tokens")
+        if input_other is None or output is None:
+            return None, None, None
+        return input_other, input_cached or 0, output
+
+    async def _tracked_llm_generate(
+        self, *, kind: str, provider_id: str, system_prompt: str, prompt: str
+    ):
+        """Call AstrBot's selected chat model and record returned token usage only."""
+        model = await self._model_label(provider_id)
+        try:
+            response = await asyncio.wait_for(
+                self.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    system_prompt=system_prompt,
+                    prompt=prompt,
+                ),
+                timeout=150,
+            )
+        except Exception:
+            try:
+                await asyncio.to_thread(
+                    self.store.record_model_usage, kind, model, "failed"
+                )
+            except Exception:  # noqa: BLE001 - accounting must not mask provider errors
+                pass
+            raise
+
+        try:
+            await asyncio.to_thread(
+                self.store.record_model_usage,
+                kind,
+                model,
+                "success",
+                *self._usage_numbers(response),
+            )
+        except Exception:  # noqa: BLE001 - accounting must not break consolidation
+            pass
+        return response
 
     def _register_api(self) -> None:
         for name, handler, methods in (
@@ -959,11 +1034,11 @@ class PerspectiveMemoryPlugin(Star):
             + (PROMPT + "\n" + VIEW_PROMPT if impressions else NO_VIEWS)
         )
         instructions += self._voice_prompt(persona_id)
-        response = await asyncio.wait_for(
-            self.context.llm_generate(
-                chat_provider_id=provider_id, system_prompt=instructions, prompt=prompt
-            ),
-            timeout=150,
+        response = await self._tracked_llm_generate(
+            kind="impressions" if impressions else "legacy_memory",
+            provider_id=provider_id,
+            system_prompt=instructions,
+            prompt=prompt,
         )
         memories, updates = decode_batch(response.completion_text or "")
         if not impressions:
@@ -1084,13 +1159,11 @@ class PerspectiveMemoryPlugin(Star):
                 + "\n本批只属于一个会话。若有 sessions，episodes.session 是对照表键，user 是该组 partner，assistant 是我。updates 必须为空数组，不整理观点或印象。"
             )
             instructions += self._voice_prompt(persona_id)
-            response = await asyncio.wait_for(
-                self.context.llm_generate(
-                    chat_provider_id=provider_id,
-                    system_prompt=instructions,
-                    prompt=prompt,
-                ),
-                timeout=150,
+            response = await self._tracked_llm_generate(
+                kind="memory",
+                provider_id=provider_id,
+                system_prompt=instructions,
+                prompt=prompt,
             )
             memories, _ = decode_batch(response.completion_text or "")
             clean, skipped = validate_memories(
@@ -1189,7 +1262,9 @@ class PerspectiveMemoryPlugin(Star):
             list(dict.fromkeys([r["ref"] for r in people] + evidence_ids)),
             identity_only=True,
         )
+        source_rows = await asyncio.to_thread(self.store.evidence, evidence_ids)
         identities = {r["id"]: r for r in identity_rows}
+        source_by_id = {r["id"]: r for r in source_rows}
         references = {
             boundary(identities[p["ref"]]): p["ref"]
             for p in people
@@ -1201,6 +1276,7 @@ class PerspectiveMemoryPlugin(Star):
         for opinion in opinions:
             eid = opinion["evidence_ids"][0] if opinion["evidence_ids"] else None
             source = identities.get(eid) or {}
+            evidence = source_by_id.get(eid) or {}
             is_self = opinion["kind"] == "self_view"
             label = persona_names.get(opinion["persona_id"], opinion["persona_id"])
             if not is_self:
@@ -1233,6 +1309,18 @@ class PerspectiveMemoryPlugin(Star):
                 ),
             )
             opinion["viewpoint_label"] = label
+            original = re.sub(r"\s+", " ", str(evidence.get("content") or "")).strip()
+            opinion["evidence_preview"] = (
+                original[:220].rstrip() + ("…" if len(original) > 220 else "")
+            )
+            opinion["evidence_role"] = str(evidence.get("role") or "")
+            opinion["evidence_speaker_name"] = (
+                "她"
+                if evidence.get("role") == "assistant"
+                else str(evidence.get("speaker_name") or label or "对话方")
+            )
+            opinion["evidence_created_at"] = float(evidence.get("created_at") or 0)
+            opinion["evidence_id"] = eid
             opinion["partner"] = "" if is_self else label
             opinion["source_channel"] = (
                 "群聊" if str(source.get("audience_key", "")).startswith("group:") else "私聊"
@@ -1263,6 +1351,7 @@ class PerspectiveMemoryPlugin(Star):
             "runs": await asyncio.to_thread(self.store.run_status),
             "memory_runs": await asyncio.to_thread(self.store.memory_status),
             "stats": stats,
+            "model_usage": await asyncio.to_thread(self.store.model_usage_summary),
             "legacy": await asyncio.to_thread(self.store.backlog),
             "kinds": KINDS,
             "people": people,
