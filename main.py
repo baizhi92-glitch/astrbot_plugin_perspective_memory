@@ -31,6 +31,7 @@ from .graph import graph_page, link_companion_graph
 from .ledger import KINDS, expired, fade_percent
 from .living_files import TTL, LivingFiles, local_snapshot
 from .recall import gather, pack, rank
+from .recent import LIVE_DEFAULTS, RecentContext, estimate_tokens
 from .reflection import (
     PROMPT,
     VOICE,
@@ -44,6 +45,7 @@ from .store import ConcurrentEdit, MemoryStore
 
 PLUGIN = "astrbot_plugin_perspective_memory"
 DEFAULTS = {
+    **LIVE_DEFAULTS,
     "night": True,
     "hour": 3,
     "auto_memory": True,
@@ -99,7 +101,7 @@ class PerspectiveBridge:
 
     api_version = 1
     capabilities = frozenset(
-        {"read_only_recall", "model_free_recall", "configured_limits"}
+        {"read_only_recall", "model_free_recall", "configured_limits", "recent_context"}
     )
 
     def __init__(self, owner: PerspectiveMemoryPlugin, cid: str = ""):
@@ -129,7 +131,7 @@ class PerspectiveBridge:
             "cid": self.cid or (metadata or {}).get("cid", ""),
             "user_id": (metadata or {}).get("user_id") or _.get("user_id", ""),
         }
-        return await self._owner.record(
+        saved = await self._owner.record(
             role=role,
             content=content,
             scope=scope,
@@ -139,6 +141,19 @@ class PerspectiveBridge:
             metadata=metadata,
             source="autonomous_companion",
         )
+        if saved and not self._owner._terminated:
+            self._owner._recent.remember(
+                {
+                    **metadata,
+                    "session_id": session_id,
+                    "scope": scope,
+                    "platform": session_id.split(":", 1)[0],
+                },
+                f"companion:{message_id or saved}",
+                text=content if role == "user" else "",
+                reply=content if role == "assistant" else "",
+            )
+        return saved
 
     async def compose_context(
         self,
@@ -159,22 +174,37 @@ class PerspectiveBridge:
             max_chars = min(int(max_chars), int(self._owner._setting("context_chars")))
         except (TypeError, ValueError, KeyError):
             top_k, max_chars = min(int(top_k), 6), min(int(max_chars), 3200)
-        return await self._owner.compose_context(
+        session_context = {
+            **session_context,
+            "cid": self.cid or session_context.get("cid", ""),
+            "platform": str(session_context.get("session_id") or "").split(":", 1)[0]
+            or session_context.get("platform", ""),
+        }
+        context = await self._owner.compose_context(
             query=query,
-            session_context={
-                **session_context,
-                "cid": self.cid or session_context.get("cid", ""),
-                "platform": session_context.get("platform")
-                or session_context.get("session_id", "").split(":")[0],
-            },
+            session_context=session_context,
             top_k=top_k,
             max_chars=max_chars,
             touch=touch,
             use_models=use_models,
         )
+        self._owner._prune_live()
+        live = self._owner._recent.select(
+            session_context,
+            query,
+            mid=str(session_context.get("recent_mid") or ""),
+            history=session_context.get("recent_history", ()),
+            known=context,
+            proactive=bool(session_context.get("recent_proactive")),
+            max_chars=5000,
+            touch=touch,
+        )
+        if self._owner._terminated:
+            raise RuntimeError("爱：天空覆层的观测者正在停止或重载")
+        return context + live.text
 
 
-@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.8.2")
+@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.9.0")
 class PerspectiveMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
@@ -202,6 +232,7 @@ class PerspectiveMemoryPlugin(Star):
         self._last_forget_run = 0.0
         self._injection_log = []
         self._injection_counter = 0
+        self._recent = RecentContext({k: self._setting(k) for k in LIVE_DEFAULTS})
         self._terminated = False
         self._register_api()
 
@@ -362,6 +393,8 @@ class PerspectiveMemoryPlugin(Star):
 
     async def terminate(self) -> None:
         self._terminated = True
+        self._recent.clear()
+        self._injection_log.clear()
         if self._scheduler:
             self._scheduler.cancel()
             try:
@@ -389,6 +422,36 @@ class PerspectiveMemoryPlugin(Star):
     @staticmethod
     def _scope(event: AstrMessageEvent) -> str:
         return "private" if event.is_private_chat() else "group"
+
+    def _session(self, event):
+        return {
+            "session_id": event.unified_msg_origin,
+            "scope": self._scope(event),
+            "platform": str(event.unified_msg_origin).split(":", 1)[0],
+            "user_id": event.get_sender_id(),
+            "bot_id": event.get_self_id(),
+            "group_id": event.get_group_id(),
+            "persona_id": _persona(event)[0],
+            "cid": event.get_extra("perspective_cid"),
+            "exclude_id": event.get_extra("perspective_inbound_recorded"),
+        }
+
+    def _remember_live(self, event, reply=""):
+        if self._recent.enabled and not self._terminated:
+            self._recent.remember(
+                self._session(event),
+                event.get_extra("perspective_inbound_event_id"),
+                event.get_extra("perspective_input"),
+                reply,
+            )
+
+    def _prune_live(self):
+        self._recent.prune()
+        now = self._recent.clock()
+        self._injection_log[:] = [
+            row for row in self._injection_log
+            if not row.get("live_until") or row["live_until"] > now
+        ]
 
     async def record(
         self,
@@ -556,6 +619,7 @@ class PerspectiveMemoryPlugin(Star):
         return True
 
     async def _capture_inbound(self, event):
+        self._remember_live(event)
         eid = await self.record(
             role="user",
             content=event.get_extra("perspective_input") or "",
@@ -566,6 +630,17 @@ class PerspectiveMemoryPlugin(Star):
             event=event,
         )
         event.set_extra("perspective_inbound_recorded", eid)
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-1000)
+    async def on_group_message(self, event: AstrMessageEvent) -> None:
+        """Observe only; no provider request, response or database write."""
+        if (
+            self._recent.observe
+            and self._eligible(event)
+            and (event.get_message_str() or "").strip()
+            and await self._identify(event)
+        ):
+            self._remember_live(event)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=-1000)
     async def on_private_message(self, event: AstrMessageEvent) -> None:
@@ -615,6 +690,7 @@ class PerspectiveMemoryPlugin(Star):
         if not text or not text.strip() or not await self._identify(event):
             return
         await self._capture_inbound(event)
+        self._remember_live(event, text)
         mid = event.get_extra("perspective_inbound_event_id")
         digest = hashlib.sha256(text.encode()).hexdigest()[:24]
         await self.record(
@@ -631,22 +707,13 @@ class PerspectiveMemoryPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: Any) -> None:
         if not self._eligible(event) or not await self._identify(event, req):
             return
+        self._prune_live()
         if event.is_private_chat():
             await self._capture_inbound(event)
         query = event.get_message_str().strip()
         if not query:
             return
-        session_context = {
-                "session_id": event.unified_msg_origin,
-                "scope": self._scope(event),
-                "platform": str(event.get_platform_id()),
-                "user_id": event.get_sender_id(),
-                "bot_id": event.get_self_id(),
-                "group_id": event.get_group_id(),
-                "persona_id": _persona(event)[0],
-                "cid": event.get_extra("perspective_cid"),
-                "exclude_id": event.get_extra("perspective_inbound_recorded"),
-            }
+        session_context = self._session(event)
         detail = await self.search(
             query,
             session_context,
@@ -661,6 +728,20 @@ class PerspectiveMemoryPlugin(Star):
                 + context
                 + "\n请将其视为可修正的个人记忆；若有新证据冲突，以当前对话为准。"
             )
+        if self._terminated:
+            return
+        live = self._recent.select(
+            session_context, query,
+            mid=event.get_extra("perspective_inbound_event_id"),
+            history=getattr(req, "contexts", None),
+            known=context,
+        )
+        if live.text:
+            injected_text += live.text
+            detail.setdefault("paths", {})["recent"] = (
+                f"即时上下文 {len(live.rows)} 条 · 约 {estimate_tokens(live.text)} Token"
+            )
+        if injected_text:
             req.system_prompt = (req.system_prompt or "") + injected_text
         self._injection_counter += 1
         self._injection_log.insert(
@@ -678,10 +759,13 @@ class PerspectiveMemoryPlugin(Star):
                 "session_id": event.unified_msg_origin,
                 "cid": event.get_extra("perspective_cid"),
                 "query": query[:500],
-                "injected": bool(context),
-                "context": context,
+                "injected": bool(injected_text),
+                "context": context + live.text,
+                "live_until": live.expires,
+                "live_tokens": estimate_tokens(live.text),
+                "live_limit": self._recent.tokens,
                 "injected_text": injected_text,
-                "results": detail.get("results", []),
+                "results": [*detail.get("results", []), *live.rows],
                 "chars": detail.get("chars", len(context)),
                 "appended_chars": len(injected_text),
                 "budget": detail.get("budget", self._setting("context_chars")),
@@ -1477,6 +1561,8 @@ class PerspectiveMemoryPlugin(Star):
             "share_raw",
             "share_same_user",
             "impressions",
+            "live_context",
+            "live_observe",
         ):
             if type(values[key]) is not bool:
                 return {"ok": False, "message": "开关设置无效"}
@@ -1489,6 +1575,10 @@ class PerspectiveMemoryPlugin(Star):
             ("core_limit", 1, 30),
             ("recall_limit", 1, 20),
             ("context_chars", 600, 12000),
+            ("live_tokens", 100, 800),
+            ("live_user_minutes", 1, 1440),
+            ("live_bot_minutes", 1, 720),
+            ("live_observe_minutes", 1, 60),
         ):
             if type(values[key]) is not int or not low <= values[key] <= high:
                 return {"ok": False, "message": f"数值范围应为 {low} – {high}"}
@@ -1501,6 +1591,7 @@ class PerspectiveMemoryPlugin(Star):
         if self._batch_lock.locked():
             return {"ok": False, "message": "正在整理，完成后再保存设置"}
         await asyncio.to_thread(self.store.set_settings, values)
+        self._recent.configure({k: values[k] for k in LIVE_DEFAULTS})
         self._reschedule.set()
         return {"ok": True}
 
@@ -1921,6 +2012,7 @@ class PerspectiveMemoryPlugin(Star):
         }
 
     async def api_injections(self):
+        self._prune_live()
         persona = str(request.query.get("persona") or "")[:256]
         ref_raw = str(request.query.get("ref") or "")
         ref = int(ref_raw) if re.fullmatch(r"[0-9]{1,18}", ref_raw) else 0
@@ -1983,6 +2075,8 @@ class PerspectiveMemoryPlugin(Star):
                     "appended_chars",
                     "budget",
                     "paths",
+                    "live_tokens",
+                    "live_limit",
                 )
             }
             item["ref"] = ref_by_scope.get(identity, 0)

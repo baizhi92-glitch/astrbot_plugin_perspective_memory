@@ -171,6 +171,12 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.ctx.calls, 0)
 
+    async def test_unmentioned_group_messages_are_short_term_only(self):
+        await self.plugin.on_group_message(self.e)
+        self.assertEqual(self.store.episode_count(), 0)
+        self.assertEqual(self.ctx.calls, 0)
+        self.assertTrue(self.plugin._recent.rooms)
+
     async def test_fallback_and_synthetic(self):
         for _ in range(2):
             e = Event(mid="")

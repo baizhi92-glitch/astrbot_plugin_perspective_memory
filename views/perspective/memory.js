@@ -1212,6 +1212,7 @@ async function comparePicked() {
 const settingsSections = {
   timing: "整理与淡忘",
   recall: "检索与注入",
+  live: "实时上下文",
   sharing: "共享范围",
   history: "运行记录",
 };
@@ -1229,10 +1230,11 @@ function injectionCards(entry) {
     .map((item) => {
       const fields = Array.isArray(item.fields) ? item.fields : [];
       const raw = item.kind === "raw";
+      const live = item.kind === "recent";
       const view = item.kind === "self_view" || item.kind === "other_view";
       const title = fields.slice(0, 3).join(" · ") || item.kind || "记忆内容";
       const body = fields[3] || "";
-      const confidence = raw ? null : Number(fields[4] || 0) / 100;
+      const confidence = raw || live ? null : Number(fields[4] || 0) / 100;
       const details = fields.slice(view ? 5 : raw ? 4 : 5).filter(Boolean).join(" · ");
       return `<article class="inject-source"><div><b>${esc(title)}</b>${confidence == null ? "" : `<span>${esc(pct(confidence))}</span>`}</div>` +
         (body ? `<p>${esc(body)}</p>` : "") +
@@ -1326,7 +1328,15 @@ function settingsForm() {
 ${numeric("hour", "每日整点（本地时间）", 0, 23)}<p class="feedback">每个人格分批处理积压内容；观点和印象由普通记忆与原话共同支撑。可在「观点与印象」页手动补跑。</p>
 <h3 class="wide">${icon("clock-3")}普通记忆淡忘</h3>${numeric("forget_days", "基准淡忘周期（天）", 30, 3650)}
 <p class="feedback wide">记忆每次被检索或补充都会延缓淡忘；重要度越高保留越久。核心和手动固定记忆不自动删除。普通记忆淡忘后会删除其历史版本；仅当原话不再被任何存留记忆或印象引用时，原话和同轮回复才一起删除。</p>
-  </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。新增模式打开后，私聊可取同一账号在群聊和私聊形成的记忆；群聊可取本群成员的群聊记忆，以及当前发言者自己的私聊记忆，其他成员的私聊内容不会带入。原话仍受单独开关限制。</p>
+ </section><section class="wide" data-settings="live"><h3 class="wide">${icon("radio")}即时上下文 · 当前进程内短期保留</h3>
+<p class="feedback wide">把近期对话作为临时线索，不替代记忆、不进印象整理，也不写入长期原话库。每次请求都先看本会话；只有话题相关或明显接续时，最多选一个跨会话来源。可在群里用本人的近期私聊帮助理解发言，但它不是可公开复述的依据；其他群友的私聊绝不跨进来。默认不增加模型请求；匹配到的文字会随当前回复一起交给本次选定模型。</p>
+${toggle("live_context", "启用即时跨会话上下文")}${toggle("live_observe", "临时观察未 @ Bot 的群聊内容（仅短期缓存）")}
+${numeric("live_tokens", "跨会话额外上下文上限（Token 估算）", 100, 800)}
+${numeric("live_user_minutes", "本人私聊与已参与群聊保留（分钟）", 1, 1440)}
+${numeric("live_bot_minutes", "其他群聊中 Bot 已参与的上下文保留（分钟）", 1, 720)}
+${numeric("live_observe_minutes", "未 @ 群聊旁观内容保留（分钟）", 1, 60)}
+<p class="feedback wide">默认值：本人会话 30 分钟、Bot 已参与的其他对话 15 分钟、未 @ 旁观内容 10 分钟；每会话最多 20 轮、全局最多 128 个最近活跃会话。完整停用会立即清空本地缓存。插件重载或停止也会清空。观察器不为旁观消息请求模型，只有 Bot 实际回复时才按现有规则写入正式记忆。</p>
+ </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}长期记忆跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。新增模式打开后，私聊可取同一账号在群聊和私聊形成的记忆；群聊可取本群成员的群聊记忆，以及当前发言者自己的私聊记忆，其他成员的私聊内容不会带入。原话仍受单独开关限制。此处只控制长期记忆，与上方短期上下文开关相互独立。</p>
  ${toggle("share_self", "她自己的观点")}${toggle("share_other", "同账号与受众的记忆、印象")}${toggle("share_raw", "同账号与受众的对话原文")}${toggle("share_same_user", "同一用户跨群聊与私聊共享记忆")}
  </section><section class="wide" data-settings="recall"><h3 class="wide">${icon("sliders-horizontal")}检索与上下文</h3><p class="wide feedback">控制每次回复可引用的记忆条数，以及注入上下文的字符预算。</p>
  ${numeric("core_limit", "核心记忆条数上限", 1, 30)}${numeric("recall_limit", "普通召回条数上限", 1, 20)}
@@ -1762,6 +1772,15 @@ document.addEventListener(
           "启用跨会话共享？",
           "跨会话记忆会按平台、机器人、人格和发言者身份过滤。群聊可读取本群公开记录；其他人的私聊不会进入群聊上下文。原话仍需单独开启共享。",
           "启用",
+        ))
+      )
+        return;
+      if (
+        values.live_context && !state.settings.live_context &&
+        !(await confirmAction(
+          "开启实时跨会话上下文？",
+          "相关聊天片段会在本机内存临时留存：本人会话最多按时限保留 30 分钟，未参与的群聊最多 10 分钟；匹配片段可能随请求发给当前模型。只选最相关的一条跨会话来源，每轮最多 800 Token。其他用户私聊绝不进入群聊上下文。不会额外调用模型。",
+          "开启",
         ))
       )
         return;

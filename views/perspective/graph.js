@@ -173,12 +173,13 @@ const MemoryGraph = (() => {
     if (start === end) return start;
     return start + " – " + (start.slice(0,10) === end.slice(0,10) ? end.slice(11) : end);
   }
-  function projectAtlas(all, active, links, branch, pins, width, height) {
-    const view = new Map(), owner = new Map();
-    const small = width < 580;
-    const area = Math.max(0, (width - 70) * (height - 160));
+  function atlasCapacity(width, height) {
+    const area = Math.max(0, width - 70) * Math.max(0, height - 160);
     const limit = Math.round(Math.max(12, Math.min(32, area / 16500)));
-    const leafLimit = Math.max(35, Math.min(180, limit * 4));
+    return { small: width < 580, limit, leafLimit: limit * 4 };
+  }
+  function projectAtlas(all, active, links, branch, pins, { small, limit, leafLimit }) {
+    const view = new Map(), owner = new Map();
     const current = branch?.members || active;
     const pinned = new Set(pins);
     if (!branch && active.size > leafLimit) {
@@ -362,9 +363,6 @@ const MemoryGraph = (() => {
     }
 
     const all = new Map(data.nodes.map((n) => [n.id, n]));
-    const atlas = all.size > 1750 || data.nodes.filter(n => n.core).length > 165 ||
-      data.nodes.filter(n => n.type === "memory").length > 650 ||
-      (root.clientWidth < 600 && all.size > 650);
     let scene = null;
     const trail = [];
     const currentGroup = () => trail[trail.length - 1];
@@ -396,7 +394,7 @@ const MemoryGraph = (() => {
         <div class="graph-board">
           <div class="graph-map">
             <canvas class="neural-canvas" tabindex="0" role="img" aria-label="记忆与印象的真实关联图，连线标明原话依据、推测、旧版和共同话题；支持平移画面、旋转、缩放和选中查看详情"></canvas>
-            ${atlas ? '<div class="graph-atlas" hidden></div>' : ""}
+            <div class="graph-atlas" hidden></div>
 
             <div class="graph-hud-top">
               <div class="graph-legend" role="group" aria-label="节点筛选">
@@ -451,6 +449,12 @@ const MemoryGraph = (() => {
 
     const layoutEl = root.querySelector(".graph-layout");
     const stage = root.querySelector(".graph-map");
+    const atlasBar = stage.querySelector(".graph-atlas");
+    let capacity = atlasCapacity(stage.clientWidth, stage.clientHeight);
+    // Use the same budget that decides how many individual nodes can be
+    // drawn. A graph can be crowded well before it has thousands of nodes.
+    let atlas = all.size > capacity.leafLimit;
+    const fullScene = { nodes: data.nodes, edges: data.edges, view: all };
     const canvas = stage.querySelector("canvas.neural-canvas");
     const panel = root.querySelector(".graph-inspector");
     const tip = stage.querySelector(".graph-tip");
@@ -913,16 +917,16 @@ const MemoryGraph = (() => {
           (!evidenceOnly || e.source === focus || e.target === focus),
       );
 
+      const hadScene = Boolean(scene);
+      const branch = currentGroup();
+      atlas = Boolean(branch) || all.size > capacity.leafLimit;
       if (atlas) {
         const pins = route.length ? route.map(step => step.id) : [focus, start].filter(Boolean);
         if (focus && !route.length && neighbors.get(focus)?.size <= 12) pins.push(...neighbors.get(focus).keys());
-        const room = stage.clientWidth;
-        scene = projectAtlas(all, activeNodes, activeEdges, currentGroup(), pins, room, stage.clientHeight);
-        const bar = stage.querySelector(".graph-atlas");
+        scene = projectAtlas(all, activeNodes, activeEdges, branch, pins, capacity);
         const groupCount = scene.nodes.filter(n => n.members).length;
-        const branch = currentGroup();
-        bar.hidden = !!route.length || (!branch && !groupCount);
-        bar.innerHTML = branch
+        atlasBar.hidden = !!route.length || (!branch && !groupCount);
+        atlasBar.innerHTML = branch
           ? btn("graph-up", "arrow-left", "上一级", "", true) +
             `<strong>${esc(branch.label)} · ${fmt(branch.count)}</strong>` +
             (trail.length > 1 || range ? btn("graph-root", "share-2", "全图", "", true) : "")
@@ -930,9 +934,15 @@ const MemoryGraph = (() => {
         layoutEl.classList.toggle("has-groups", !!groupCount);
         hoveredId = "";
         hideTooltip();
+      } else if (hadScene) {
+        scene = null;
+        atlasBar.hidden = true;
+        layoutEl.classList.remove("has-groups");
+        hoveredId = "";
+        hideTooltip();
       }
       engine.setState({
-        scene,
+        scene: scene || (hadScene ? fullScene : null),
         ids: scene ? new Set(scene.view.keys()) : activeNodes,
         edges: scene ? scene.edges : activeEdges,
         focus: choosing ? start : focus,
@@ -1345,9 +1355,19 @@ const MemoryGraph = (() => {
 
     render(true, true);
 
+    const atlasObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      if (!stage.isConnected || !stage.clientWidth || !stage.clientHeight) return;
+      const next = atlasCapacity(stage.clientWidth, stage.clientHeight);
+      if (next.limit === capacity.limit && next.small === capacity.small) return;
+      capacity = next;
+      if (atlas || all.size > capacity.leafLimit) render(true, true);
+    }) : null;
+    atlasObserver?.observe(stage);
+
     controller = {
       handle,
       dispose: () => {
+        atlasObserver?.disconnect();
         document.removeEventListener("keydown", exitImmersive, true);
         document.removeEventListener("pointerdown", closeDensityOnOutside, true);
         if (layoutEl.classList.contains("immersive")) isolate(false);
