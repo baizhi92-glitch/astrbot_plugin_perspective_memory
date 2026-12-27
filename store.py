@@ -266,6 +266,103 @@ class MemoryStore(Ledger):
                 return int(row["id"]) if row else None
             return int(cur.lastrowid)
 
+    def live_turns(self, since, until):
+        """Read a bounded tail of native dialogue, never imports or synthetic events."""
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT id, persona_id, platform, bot_id, user_id, audience_key,
+                          session_id, cid, scope, role, turn_key, created_at,
+                          substr(content,1,1200) AS content
+                   FROM episodes
+                   WHERE id >= COALESCE((SELECT id FROM episodes
+                                         ORDER BY id DESC LIMIT 1 OFFSET 4095), 0)
+                     AND created_at > ? AND created_at <= ? AND source='astrbot'
+                     AND turn_key<>'' AND cid<>'' AND scope IN ('private','group')
+                     AND ((role='user' AND speaker_id=user_id)
+                          OR (role='assistant' AND speaker_id=bot_id))
+                   ORDER BY id""",
+                (since, until),
+            ).fetchall()
+            blocked = self.excluded_evidence([r["id"] for r in rows])
+        # A withdrawn question must not reappear via its paired answer or vice versa.
+        excluded = {r["turn_key"] for r in rows if r["id"] in blocked}
+        return [dict(r) for r in rows if r["turn_key"] not in excluded]
+
+    def speech_predecessors(self, scope, exclude_id):
+        """Read only the preceding same-sender turns of this conversation branch."""
+        if not scope[6]:
+            return []
+        with self._lock:
+            return self.db.execute(
+                f"""SELECT id,content,created_at FROM episodes WHERE {SCOPE_SQL}
+                AND role='user' AND speaker_id=user_id AND (? IS NULL OR id<?)
+                AND created_at BETWEEN ? AND ? ORDER BY created_at DESC,id DESC LIMIT 8""",
+                (
+                    *scope,
+                    exclude_id or None,
+                    exclude_id,
+                    time.time() - 300,
+                    time.time(),
+                ),
+            ).fetchall()
+
+    def own_words(
+        self,
+        scope,
+        channel,
+        start,
+        end,
+        shared,
+        cross,
+        exclude_id,
+        recent,
+        *,
+        before=None,
+        recent_seconds=120,
+        limit=256,
+    ):
+        """Apply author, audience and time before limiting the candidate pool."""
+        persona, platform, bot, audience, user, session, cid = scope
+        if not all((persona, platform, bot, user, session, audience)):
+            return []
+        where = [
+            "persona_id=? AND platform=? AND bot_id=? AND user_id=?",
+            "role='user' AND speaker_id=user_id AND scope=? AND id<>?",
+        ]
+        args = [persona, platform, bot, user, channel, exclude_id or 0]
+        if before:
+            # The original question is the cutoff, including when timestamps tie.
+            where.append("created_at<=? AND id<?")
+            args.extend(before)
+        if not shared:
+            where.append("session_id=? AND cid=?")
+            args.extend((session, cid))
+        if not (shared and cross) or (
+            channel == "group" and audience.startswith("group:")
+        ):
+            where.append("audience_key=?")
+            args.append(audience)
+        elif channel == "private":
+            where.append("audience_key=?")
+            args.append(f"dm:{platform}:{bot}:{user}")
+        else:
+            where.append("audience_key LIKE 'group:%'")
+        if start:
+            where.append("date(created_at,'unixepoch','localtime') BETWEEN ? AND ?")
+            args.extend((start, end))
+        elif recent:
+            where.append("created_at>?")
+            args.append((before[0] if before else time.time()) - recent_seconds)
+        with self._lock:
+            rows = self.db.execute(
+                f"""SELECT id,content,created_at,scope,session_id,cid,source FROM episodes
+                WHERE {" AND ".join(where)}
+                ORDER BY created_at DESC,id DESC LIMIT ?""",
+                [*args, max(1, min(256, limit))],
+            ).fetchall()
+            blocked = self.excluded_evidence([row["id"] for row in rows])
+        return [dict(row) for row in rows if row["id"] not in blocked]
+
     def recent(
         self,
         persona,
@@ -282,6 +379,7 @@ class MemoryStore(Ledger):
         start="",
         end="",
         share_same_user=False,
+        channel="",
     ):
         terms = expanded if expanded is not None else query_terms(query)
         if not terms and not start:
@@ -299,6 +397,9 @@ class MemoryStore(Ledger):
                 AND (? OR (session_id=? AND cid=?))"""
             args = (persona, platform, bot, user, audience_key, shared, session, cid)
         scope += " AND role IN ('user','assistant')"
+        if channel:
+            scope += " AND scope=?"
+            args = (*args, channel)
         if start:
             scope += " AND date(created_at,'unixepoch','localtime') BETWEEN ? AND ?"
             args = (*args, start, end)

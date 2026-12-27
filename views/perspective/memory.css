@@ -2427,6 +2427,20 @@ details small {
   background: var(--wash);
 }
 .inject-query p { margin: 5px 0 0; color: var(--ink); }
+.inject-trace {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 12px 0;
+  color: var(--soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.inject-trace b { margin-right: 8px; color: var(--ink); font-weight: 550; }
+.inject-trace strong { color: var(--gold); font-weight: 500; }
+.inject-hint { margin: 0 0 12px; color: var(--soft); font-size: 12px; }
+.inject-hint summary { cursor: pointer; }
+.inject-hint p { color: var(--silver); line-height: 1.7; overflow-wrap: anywhere; }
 .inject-columns {
   margin-top: 20px;
   display: grid;

@@ -1242,6 +1242,22 @@ function injectionCards(entry) {
     })
     .join("");
 }
+function injectionTrace(entry) {
+  const items = entry.results || [];
+  const sources = [["private", "私聊"], ["group", "群聊"]].map(([layer, name]) => {
+    const rows = items.filter(item => item.layer === layer);
+    const live = rows.filter(item => item.kind === "recent").length;
+    const raw = rows.filter(item => item.kind === "raw").length;
+    return '<span><b>' + name + '</b>即时 ' + live + ' · 原话 ' + raw +
+      ' · 记忆 ' + (rows.length - live - raw) + '</span>';
+  });
+  const mixed = items.filter(item => !["private", "group"].includes(item.layer)).length;
+  return '<div class="inject-trace">' + sources.join("") +
+    (mixed ? '<span>混合或未分层 ' + mixed + '</span>' : "") +
+    '<strong>' + esc(entry.disclosure || "未记录公开范围") + '</strong></div>' +
+    (entry.reminder_text ? '<details class="inject-hint"><summary>查看本轮临时提醒</summary><p>' +
+      esc(entry.reminder_text) + '</p></details>' : "");
+}
 function injectionDashboard(rows) {
   const current = rows[0];
   const pctUsed = current ? Math.max(0, Math.min(100, Math.round((current.chars / Math.max(1, current.budget)) * 100))) : 0;
@@ -1251,7 +1267,9 @@ function injectionDashboard(rows) {
     ? rows.slice(1).map((entry) => '<details class="inject-entry"><summary><b>' +
       esc(entry.persona_name || entry.persona_id) + '</b><span>' + dt(entry.created_at) + '</span><em>' +
       (entry.injected ? fmt(entry.chars) + ' 字符 · ' + (entry.results || []).length + ' 条实际注入' : '未命中 · 未注入') +
-      '</em></summary><div class="inject-columns"><section><h4>本轮结果</h4><div class="inject-sources">' +
+      '</em></summary><div class="inject-query"><small>' + esc(entry.channel) + ' · ' +
+      esc(entry.session_label) + '</small><p>' + esc(entry.query) + '</p></div>' + injectionTrace(entry) +
+      '<div class="inject-columns"><section><h4>本轮结果</h4><div class="inject-sources">' +
       (injectionCards(entry) || '<p class="feedback">没有命中内容。</p>') + '</div></section><section class="inject-exact"><h4>当时追加给模型的完整内容</h4><pre>' + esc(exactText(entry)) +
       '</pre></section></div></details>').join("")
     : '<p class="feedback">暂无记录。</p>';
@@ -1262,13 +1280,14 @@ function injectionDashboard(rows) {
       '</p></div><div class="inject-budget"><b>' + fmt(current.chars) + ' <small>/ ' + fmt(current.budget) +
       ' 字符</small></b><i><em style="width:' + pctUsed + '%"></em></i><span>' + pctUsed + '% 预算使用</span></div></div>' +
       '<div class="inject-query"><small>触发这次注入的提问</small><p>' + esc(current.query) + '</p></div>' +
+      injectionTrace(current) +
       '<div class="inject-columns"><section><h4>' + (current.injected ? '实际注入的条目 <span>' + (current.results || []).length + '</span>' : '本轮没有命中记忆') + '</h4><div class="inject-sources">' +
       (injectionCards(current) || '<p class="feedback">没有记忆进入本轮上下文。可查看「检索诊断」了解原因。</p>') + '</div></section><section class="inject-exact"><h4>' + (current.injected ? '实际追加给模型的完整内容' : '本轮追加内容') + '</h4><pre>' +
       esc(exactText(current)) + '</pre><small>记忆正文占预算 ' + fmt(current.chars) + ' 字符；包含系统提示包装后共追加 ' + fmt(current.appended_chars || 0) + ' 字符。</small></section></div></article>'
     : '<div class="inject-empty">' + empty("本次插件运行期间还没有真实记忆命中", "scan-eye") +
       '<p>当记忆实际进入一次回复的系统提示词后，这里会展示完整内容、命中原因和预算占用。检索诊断不会被记成注入。</p></div>';
   $("list").innerHTML = '<section class="injection-board"><header class="inject-heading"><div><small>LIVE CONTEXT · ' + rows.length +
-    ' 次检索</small><h2>记忆注入面板</h2><p>逐次记录本轮是否命中，以及真正追加进模型系统提示词的原文。</p></div>' +
+    ' 次检索</small><h2>记忆注入面板</h2><p>按来源核对插件交给模型的内容。允许公开只对当次回答有效，不代表模型已复述。</p></div>' +
     btn("refresh", "refresh-cw", "刷新记录", "", true) + '</header>' + currentPanel +
     '<details class="inject-history"><summary>' + icon("history", 16) + '最近检索记录 <span>' + rows.length + ' / 100</span></summary>' + history +
     '</details><p class="inject-retention">为避免额外长期保存私人对话，这些记录只保存在当前插件运行内，最多 100 次；插件重载后清空。</p></section>';
@@ -1328,15 +1347,16 @@ function settingsForm() {
 ${numeric("hour", "每日整点（本地时间）", 0, 23)}<p class="feedback">每个人格分批处理积压内容；观点和印象由普通记忆与原话共同支撑。可在「观点与印象」页手动补跑。</p>
 <h3 class="wide">${icon("clock-3")}普通记忆淡忘</h3>${numeric("forget_days", "基准淡忘周期（天）", 30, 3650)}
 <p class="feedback wide">记忆每次被检索或补充都会延缓淡忘；重要度越高保留越久。核心和手动固定记忆不自动删除。普通记忆淡忘后会删除其历史版本；仅当原话不再被任何存留记忆或印象引用时，原话和同轮回复才一起删除。</p>
- </section><section class="wide" data-settings="live"><h3 class="wide">${icon("radio")}即时上下文 · 当前进程内短期保留</h3>
-<p class="feedback wide">把近期对话作为临时线索，不替代记忆、不进印象整理，也不写入长期原话库。每次请求都先看本会话；只有话题相关或明显接续时，最多选一个跨会话来源。可在群里用本人的近期私聊帮助理解发言，但它不是可公开复述的依据；其他群友的私聊绝不跨进来。默认不增加模型请求；匹配到的文字会随当前回复一起交给本次选定模型。</p>
+ </section><section class="wide" data-settings="live"><h3 class="wide">${icon("radio")}即时上下文 · 群聊与私聊接续</h3>
+<p class="feedback wide">优先使用本会话。若同时开启原文共享和同一用户跨群聊与私聊共享，可自动补充本人最近的群聊、私聊各一轮，跳过已在上下文中的内容。私聊只辅助理解，不在群里复述；不带入他人的私聊。不额外请求模型。</p>
 ${toggle("live_context", "启用即时跨会话上下文")}${toggle("live_observe", "临时观察未 @ Bot 的群聊内容（仅短期缓存）")}
 ${numeric("live_tokens", "跨会话额外上下文上限（Token 估算）", 100, 800)}
 ${numeric("live_user_minutes", "本人私聊与已参与群聊保留（分钟）", 1, 1440)}
 ${numeric("live_bot_minutes", "其他群聊中 Bot 已参与的上下文保留（分钟）", 1, 720)}
 ${numeric("live_observe_minutes", "未 @ 群聊旁观内容保留（分钟）", 1, 60)}
-<p class="feedback wide">默认值：本人会话 30 分钟、Bot 已参与的其他对话 15 分钟、未 @ 旁观内容 10 分钟；每会话最多 20 轮、全局最多 128 个最近活跃会话。完整停用会立即清空本地缓存。插件重载或停止也会清空。观察器不为旁观消息请求模型，只有 Bot 实际回复时才按现有规则写入正式记忆。</p>
- </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}长期记忆跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。新增模式打开后，私聊可取同一账号在群聊和私聊形成的记忆；群聊可取本群成员的群聊记忆，以及当前发言者自己的私聊记忆，其他成员的私聊内容不会带入。原话仍受单独开关限制。此处只控制长期记忆，与上方短期上下文开关相互独立。</p>
+<p class="feedback wide">按发言时间接续对话，连发、插话和未回复的消息都算。每会话最多缓存 96 条消息（双方合计），共 128 个会话。每次带入多少取决于消息长度和 Token 上限。</p>
+<p class="feedback wide">默认保留：本人 30 分钟、Bot 已参与的其他对话 15 分钟、未 @ 旁观消息 10 分钟。完整停用会清空缓存。开启上述两项共享时，重载可从已保存原话恢复最近半小时内仍有效的对话，不重计时间，不恢复旁观消息。</p>
+ </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}长期记忆跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。开启同一用户共享后，私聊可取本人参与的群聊和私聊记忆；群聊可取本群记忆和当前发言者自己的私聊记忆。重载恢复与双向自动补充还需要同时开启对话原文共享和即时上下文。</p>
  ${toggle("share_self", "她自己的观点")}${toggle("share_other", "同账号与受众的记忆、印象")}${toggle("share_raw", "同账号与受众的对话原文")}${toggle("share_same_user", "同一用户跨群聊与私聊共享记忆")}
  </section><section class="wide" data-settings="recall"><h3 class="wide">${icon("sliders-horizontal")}检索与上下文</h3><p class="wide feedback">控制每次回复可引用的记忆条数，以及注入上下文的字符预算。</p>
  ${numeric("core_limit", "核心记忆条数上限", 1, 30)}${numeric("recall_limit", "普通召回条数上限", 1, 20)}

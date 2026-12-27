@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_integration import Event, candidate
@@ -363,6 +364,158 @@ class MemoryFlow(unittest.IsolatedAsyncioTestCase):
 
         wrong_persona = Event(group="g1", user="alice", mid="ask-other", persona="另一个人格")
         self.assertEqual(await recall(wrong_persona), "")
+
+    async def test_two_long_term_layers_share_slots_and_obey_audience(self):
+        self.store.set_settings({"share_same_user": True, "share_raw": False})
+        for n in range(6):
+            user = "bob" if n == 1 else "alice"
+            e = Event(
+                group="" if n < 2 else "g", user=user, mid=f"s{n}", text=f"画展路线{n}"
+            )
+            self.fields = {
+                "subject": "画展",
+                "slot": "",
+                "tags": ["画展"],
+                "claim": f"参观方案{n}",
+                "importance": 0.4 if n < 2 else 0.8,
+            }
+            e.reply("知道了")
+            await self.plugin.after_message_sent(e)
+            self.assertTrue((await self.plugin.run_memories())["ok"])
+
+        calls = self.ctx.calls
+        session = Event().session()
+        result = await self.plugin.search("画展", session, 2, 1100)
+        memories = [m for m in result["results"] if m["kind"] != "raw"]
+        self.assertEqual(len(memories), 2)
+        self.assertEqual({m["layer"] for m in memories}, {"private", "group"})
+        self.assertIn("参观方案0", result["context"])
+        self.assertNotIn("参观方案1", result["context"])
+        self.assertNotIn("画展路线0", result["context"])
+        self.assertIn("私聊记忆", result["context"])
+        self.assertIn("群聊记忆", result["context"])
+        self.assertIn("1 条", result["paths"]["private"])
+        self.assertIn("1 条", result["paths"]["group"])
+        self.assertLessEqual(len(result["context"]), 1100)
+        req = SimpleNamespace(system_prompt="")
+        with patch.object(
+            self.store,
+            "recent",
+            side_effect=AssertionError("duplicate transcript search"),
+        ):
+            await self.plugin.on_llm_request(Event(text="画展", mid="auto"), req)
+        logged = self.plugin._injection_log[0]
+        self.assertIn("私聊记忆", req.system_prompt)
+        self.assertIn("群聊记忆", req.system_prompt)
+        self.assertFalse(any(r["kind"] == "raw" for r in logged["results"]))
+        self.assertNotIn("参观方案1", req.system_prompt)
+        for question, layer in (
+            ("只查私聊里的画展", "private"),
+            ("群里的画展", "group"),
+        ):
+            result = await self.plugin.search(question, session, 2, 1100)
+            self.assertEqual(
+                {m["layer"] for m in result["results"] if m["kind"] != "raw"}, {layer}
+            )
+            if layer == "private":
+                self.assertNotIn("画展路线", result["context"])
+            else:
+                self.assertNotIn("参观方案0", result["context"])
+        self.store.set_settings({"share_same_user": False})
+        result = await self.plugin.search("画展", session, 2, 1100)
+        self.assertNotIn("参观方案0", result["context"])
+        self.assertNotIn("private", result["paths"])
+        self.assertEqual(self.ctx.calls, calls)
+
+    async def test_recent_layers_use_observation_time_and_never_revive_or_leak(self):
+        self.store.set_settings({"share_same_user": True, "share_raw": False})
+        for n, (group, user, claim) in enumerate(
+            (
+                ("", "alice", "旧私聊方案"),
+                ("g", "alice", "展馆走北门"),
+                ("", "alice", "海报用暖杏色"),
+                ("g", "bob", "别人的行程"),
+                ("", "bob", "不能出现的私聊"),
+                ("other", "alice", "另一群安排"),
+            )
+        ):
+            e = Event(group=group, user=user, mid=f"r{n}", text=f"来源凭据{n}")
+            self.fields = {
+                "subject": f"活动{n}",
+                "slot": "",
+                "tags": [],
+                "claim": claim,
+                "importance": 0.4,
+            }
+            e.reply("收到")
+            await self.plugin.after_message_sent(e)
+            self.assertTrue((await self.plugin.run_memories())["ok"])
+        self.plugin._recent.rooms.clear()
+        calls = self.ctx.calls
+        req = SimpleNamespace(system_prompt="")
+        await self.plugin.on_llm_request(
+            Event(text="就按之前商量的办吧", mid="go"), req
+        )
+        log = self.plugin._injection_log[0]
+        for label, phrase in (
+            ("最近私聊记忆", "海报用暖杏色"),
+            ("最近群聊记忆", "展馆走北门"),
+        ):
+            self.assertIn(label, req.system_prompt)
+            self.assertIn(label, " ".join(log["paths"].values()))
+            self.assertEqual(req.system_prompt.count(phrase), 1)
+        for phrase in (
+            "旧私聊方案",
+            "别人的行程",
+            "不能出现的私聊",
+            "另一群安排",
+            "来源凭据",
+        ):
+            self.assertNotIn(phrase, req.system_prompt)
+        self.assertEqual(
+            self.store.db.execute("SELECT sum(access_count) FROM memories").fetchone()[
+                0
+            ],
+            0,
+        )
+        self.assertEqual(self.ctx.calls, calls)
+        with self.store.db:
+            self.store.db.execute("UPDATE memories SET observed_at=observed_at-90000")
+        req = SimpleNamespace(system_prompt="")
+        await self.plugin.on_llm_request(Event(text="照原计划推进", mid="old"), req)
+        self.assertNotIn("海报用暖杏色", req.system_prompt)
+        self.assertNotIn("展馆走北门", req.system_prompt)
+
+    async def test_live_handoff_replaces_its_own_recent_background_not_topic_hits(self):
+        self.store.set_settings({"share_same_user": True, "share_raw": True})
+        await self.tell(
+            "封面备选是海蓝和烟灰",
+            subject="配色备选",
+            slot="",
+            importance=0.5,
+            tags=["美术"],
+        )
+        req = SimpleNamespace(system_prompt="")
+        await self.plugin.on_llm_request(
+            Event(group="", cid="dm", text="就定后面那个", mid="pick"), req
+        )
+        self.assertEqual(req.system_prompt.count("封面备选是海蓝和烟灰"), 1)
+        log = self.plugin._injection_log[0]
+        self.assertIn("即时上下文覆盖", log["paths"]["latest_group"])
+        self.assertIn("跨会话接续", log["paths"]["recent"])
+        result = await self.plugin.search("配色备选", self.event.session(), 6, 800)
+        self.assertIn("已在相关记忆中", result["paths"]["latest_group"])
+        self.assertLessEqual(result["chars"], 800)
+        self.assertFalse(any(row.get("recent_only") for row in result["results"]))
+        for text in (
+            "换个话题",
+            "晚安",
+            "昨天的画",
+            "我在群里说了什么",
+            "只看私聊记录",
+        ):
+            result = await self.plugin.search(text, self.event.session(), 6, 800)
+            self.assertNotIn("latest_group", result["paths"], text)
 
     async def test_same_user_mode_never_uses_portable_view_to_bypass_private_boundary(self):
         self.store.set_settings(

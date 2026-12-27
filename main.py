@@ -31,7 +31,7 @@ from .graph import graph_page, link_companion_graph
 from .ledger import KINDS, expired, fade_percent
 from .living_files import TTL, LivingFiles, local_snapshot
 from .recall import gather, pack, rank
-from .recent import LIVE_DEFAULTS, RecentContext, estimate_tokens
+from .recent import LIVE_DEFAULTS, LiveBlock, RecentContext, estimate_tokens
 from .reflection import (
     PROMPT,
     VOICE,
@@ -40,7 +40,7 @@ from .reflection import (
     valid_confidence,
     validate,
 )
-from .retrieval import QueryPlan, _terms, excerpt
+from .retrieval import QueryPlan, _terms, excerpt, public_quote_request, speech_query
 from .store import ConcurrentEdit, MemoryStore
 
 PLUGIN = "astrbot_plugin_perspective_memory"
@@ -94,6 +94,23 @@ def _audience(
         group_id = group_id or hashlib.sha256(session_id.encode()).hexdigest()[:12]
         return f"group:{platform}:{bot_id}:{group_id}"
     return f"dm:{platform}:{bot_id}:{user_id}"
+
+
+def _direct_group_text(event, query):
+    """Consent must be in the sender's plain message, never in a reply or forward."""
+    if not event.get_group_id() or event.is_private_chat():
+        return False
+    parts = getattr(event.message_obj, "message", None)
+    if not parts:
+        return False
+    plain = []
+    for part in parts:
+        kind = type(part).__name__
+        if kind == "Plain":
+            plain.append(part.text)
+        elif kind != "At" or str(part.qq) != str(event.get_self_id()):
+            return False
+    return "".join(plain).strip() == query
 
 
 class PerspectiveBridge:
@@ -152,6 +169,8 @@ class PerspectiveBridge:
                 f"companion:{message_id or saved}",
                 text=content if role == "user" else "",
                 reply=content if role == "assistant" else "",
+                user_eid=saved if role == "user" else None,
+                reply_eid=saved if role == "assistant" else None,
             )
         return saved
 
@@ -176,6 +195,7 @@ class PerspectiveBridge:
             top_k, max_chars = min(int(top_k), 6), min(int(max_chars), 3200)
         session_context = {
             **session_context,
+            "_live_auto": True,
             "cid": self.cid or session_context.get("cid", ""),
             "platform": str(session_context.get("session_id") or "").split(":", 1)[0]
             or session_context.get("platform", ""),
@@ -201,10 +221,12 @@ class PerspectiveBridge:
         )
         if self._owner._terminated:
             raise RuntimeError("爱：天空覆层的观测者正在停止或重载")
+        if live.text and speech_query(query):
+            return live.text
         return context + live.text
 
 
-@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.9.0")
+@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.10.0")
 class PerspectiveMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
@@ -388,6 +410,33 @@ class PerspectiveMemoryPlugin(Star):
             )
 
     async def initialize(self) -> None:
+        if (
+            self._recent.enabled
+            and self._setting("share_same_user")
+            and self._setting("share_raw")
+        ):
+            try:
+                now = time.time()
+                since = max(
+                    now - self._recent.window,
+                    self.store.get_setting("_live_since", 0),
+                )
+                rows = await asyncio.to_thread(self.store.live_turns, since, now)
+                branches = {}
+                manager = self.context.conversation_manager
+                for row in reversed(rows):
+                    session = row["session_id"]
+                    if session not in branches:
+                        branches[session] = await manager.get_curr_conversation_id(
+                            session
+                        )
+                    if len(branches) >= 128:
+                        break
+                self._recent.restore(rows, branches, time.time())
+            except Exception as exc:  # noqa: BLE001 - a failed warm start must not block normal chat
+                from astrbot.api import logger
+
+                logger.warning("Skipped live context recovery: %s", type(exc).__name__)
         self._scheduler = asyncio.create_task(self._night_loop())
         self._memory_scheduler = asyncio.create_task(self._memory_loop())
 
@@ -436,13 +485,15 @@ class PerspectiveMemoryPlugin(Star):
             "exclude_id": event.get_extra("perspective_inbound_recorded"),
         }
 
-    def _remember_live(self, event, reply=""):
+    def _remember_live(self, event, reply="", reply_eid=None):
         if self._recent.enabled and not self._terminated:
             self._recent.remember(
                 self._session(event),
                 event.get_extra("perspective_inbound_event_id"),
                 event.get_extra("perspective_input"),
                 reply,
+                user_eid=event.get_extra("perspective_inbound_recorded"),
+                reply_eid=reply_eid,
             )
 
     def _prune_live(self):
@@ -690,10 +741,9 @@ class PerspectiveMemoryPlugin(Star):
         if not text or not text.strip() or not await self._identify(event):
             return
         await self._capture_inbound(event)
-        self._remember_live(event, text)
         mid = event.get_extra("perspective_inbound_event_id")
         digest = hashlib.sha256(text.encode()).hexdigest()[:24]
-        await self.record(
+        reply_eid = await self.record(
             role="assistant",
             content=text,
             scope=self._scope(event),
@@ -702,6 +752,7 @@ class PerspectiveMemoryPlugin(Star):
             message_id=f"{mid}:{digest}",
             event=event,
         )
+        self._remember_live(event, text, reply_eid)
 
     @filter.on_llm_request(priority=-900)
     async def on_llm_request(self, event: AstrMessageEvent, req: Any) -> None:
@@ -713,36 +764,159 @@ class PerspectiveMemoryPlugin(Star):
         query = event.get_message_str().strip()
         if not query:
             return
-        session_context = self._session(event)
-        detail = await self.search(
-            query,
-            session_context,
-            self._setting("recall_limit"),
-            self._setting("context_chars"),
-        )
+        session_context = {**self._session(event), "_live_auto": True}
+        release = public_quote_request(query) if not event.is_private_chat() else None
+        direct = bool(release and _direct_group_text(event, query))
+        if release and not direct:
+            denied = "【私聊保护】引用、转发或非本人直接文本不构成公开授权。本轮不公开私聊。"
+            detail = {
+                "context": denied, "results": [], "chars": len(denied),
+                "paths": {}, "speech": True, "release_blocked": "非直接文本，未授权",
+            }
+        else:
+            detail = await self.search(
+                release[0] if release else query,
+                session_context,
+                self._setting("recall_limit"),
+                self._setting("context_chars"),
+                public_count=release[1] if release else 0,
+            )
         context = detail["context"]
+        if self._terminated:
+            return
+        if release:
+            # The bounded, author-checked transcript is the only allowed input
+            # here. A live timeline might include other turns and bot replies.
+            self._recent.clear_focus(session_context)
+            live = LiveBlock()
+        else:
+            live = self._recent.select(
+                session_context,
+                query,
+                mid=event.get_extra("perspective_inbound_event_id"),
+                history=getattr(req, "contexts", None),
+                known=context,
+                saved_words=detail.pop("_recent_words", ()),
+            )
+        if (
+            not release
+            and not detail.get("speech")
+            and self._setting("share_same_user")
+            and self._setting("share_raw")
+        ):
+            live = self._recent.supplement(
+                live,
+                session_context,
+                query,
+                mid=event.get_extra("perspective_inbound_event_id"),
+                history=getattr(req, "contexts", None),
+                known=context,
+            )
+        if live.rows and live.rows[0]["reasons"][0] == "本人原话":
+            # The timeline already merged eligible saved words with live turns.
+            context = ""
+            detail.update(speech=True, results=[], chars=0, paths={})
+        # Only replace background if all its evidence is already in the
+        # live exchange. Different rows can have identical words.
+        if live.covered and context:
+            lines = context.split("\n")
+            rows = detail.get("results", [])
+            if len(lines) == len(rows) + 1:
+                keep = []
+                for line, row in zip(lines[1:], rows):
+                    if (
+                        row["kind"] == "raw"
+                        and live.covered.get(row["id"]) == row["fields"][3]
+                    ):
+                        continue
+                    if (
+                        row.get("recent_only")
+                        and row["evidence_ids"]
+                        and all(eid in live.covered for eid in row["evidence_ids"])
+                    ):
+                        detail["paths"]["latest_" + row["layer"]] = (
+                            row["fields"][0] + " · 已由即时上下文覆盖"
+                        )
+                        continue
+                    keep.append((line, row))
+                context = (
+                    "\n".join([lines[0], *(line for line, _ in keep)]) if keep else ""
+                )
+                detail["results"] = [row for _, row in keep]
+                detail["chars"] = len(context)
         injected_text = ""
-        if context:
+        if context and detail.get("speech"):
+            injected_text = "\n\n" + context
+        elif context:
             injected_text = (
                 "\n\n【爱：天空覆层的观测者：核心记忆、相关经历与可修正的理解】\n"
                 + context
                 + "\n请将其视为可修正的个人记忆；若有新证据冲突，以当前对话为准。"
             )
-        if self._terminated:
-            return
-        live = self._recent.select(
-            session_context, query,
-            mid=event.get_extra("perspective_inbound_event_id"),
-            history=getattr(req, "contexts", None),
-            known=context,
-        )
         if live.text:
             injected_text += live.text
+            route = live.rows[0]["reasons"][0]
+            if live.source:
+                detail.setdefault("paths", {})["source"] = live.source
             detail.setdefault("paths", {})["recent"] = (
-                f"即时上下文 {len(live.rows)} 条 · 约 {estimate_tokens(live.text)} Token"
+                f"即时上下文 · {route} {len(live.rows)} 条 · 约 {estimate_tokens(live.text)} Token"
             )
         if injected_text:
             req.system_prompt = (req.system_prompt or "") + injected_text
+        rows = [*detail.get("results", []), *live.rows]
+        for row in live.rows:
+            label = row["fields"][0]
+            row["layer"] = "private" if "私聊" in label else "group"
+        released = bool(direct and rows and not detail.get("release_blocked"))
+        if release:
+            if released:
+                detail["paths"]["source"] = "本人私聊原话 · 按发言时间倒序选取"
+            disclosure = (
+                f"仅本轮允许公开 · 本人私聊 {len(rows)} 条" if released
+                else detail.get("release_blocked") or "未命中可公开原话"
+            )
+        elif event.is_private_chat():
+            disclosure = "私聊内回答 · 仅限当前账号"
+        else:
+            disclosure = "仅辅助理解 · 不公开私聊细节"
+        reminder = ""
+        extras = getattr(req, "extra_user_content_parts", None)
+        if (
+            detail.get("speech")
+            and (live.rows or detail.get("results"))
+            and isinstance(extras, list)
+        ):
+            from astrbot.api.agents import TextPart
+
+            # Keep raw evidence in the system prompt only. The reminder sits
+            # beside this turn's question and is not restored in later turns.
+            subject = (
+                "按时间回顾双方的对话，区分当前用户和你自己的话。"
+                if live.rows and "双方对话" in live.rows[0]["reasons"]
+                else "以当前用户本人的发言为准，不把你的话算作用户说的。"
+            )
+            if live.source:
+                subject = (
+                    f"本轮有可核实的片段，来源：{live.source}。"
+                    "先以实际记录为准；不能读完整记录不代表没有片段。"
+                    "别把记录说成猜测，也别把后来的引用当作最早来源。"
+                    + subject
+                )
+            if released:
+                rule = "仅本轮本人明确授权在本群复述本次选出的私聊原话。请直接说出具体内容，勿扩展到其他记录或他人隐私。"
+            elif event.is_private_chat():
+                rule = "这里是本人私聊，可按已有记录具体回答。"
+            elif any(row.get("layer") == "private" for row in rows):
+                rule = "本轮未授权公开私聊细节；可承认有记录，不要假称看不到或编造。"
+            else:
+                rule = "这是群聊片段，可按记录回答。"
+            reminder = (
+                f"<system_reminder>请依据「本人原话」回答。{subject}"
+                "连发和没有回复的话也算发言。本轮追问不属于历史。"
+                f"证据不足就说明，不要查群公告或群精华。{rule}</system_reminder>"
+            )
+            extras.append(TextPart(text=reminder).mark_as_temp())
+            detail["paths"]["reminder"] = "本人原话 · 仅本轮提醒"
         self._injection_counter += 1
         self._injection_log.insert(
             0,
@@ -765,7 +939,9 @@ class PerspectiveMemoryPlugin(Star):
                 "live_tokens": estimate_tokens(live.text),
                 "live_limit": self._recent.tokens,
                 "injected_text": injected_text,
-                "results": [*detail.get("results", []), *live.rows],
+                "results": rows,
+                "disclosure": disclosure,
+                "reminder_text": reminder,
                 "chars": detail.get("chars", len(context)),
                 "appended_chars": len(injected_text),
                 "budget": detail.get("budget", self._setting("context_chars")),
@@ -797,7 +973,8 @@ class PerspectiveMemoryPlugin(Star):
         return detail["context"]
 
     async def search(
-        self, query, ctx, top_k, max_chars, *, touch=True, use_models=True
+        self, query, ctx, top_k, max_chars, *, touch=True, use_models=True,
+        public_count=0,
     ):
         persona = str(ctx.get("persona_id") or "default")
         session = str(ctx.get("session_id") or "")
@@ -830,6 +1007,20 @@ class PerspectiveMemoryPlugin(Star):
             )
         }
         vector_items, semantic, paths = [], {}, {}
+        settings["layered_auto"] = bool(
+            ctx.get("_live_auto")
+            and settings["share_same_user"]
+            and self._recent.enabled
+        )
+        if public_count:
+            settings["public_count"] = min(5, public_count)
+            settings["speech_window"] = self._recent.window
+            settings["speech_tokens"] = self._recent.tokens
+        if speech_query(query):
+            use_models = False
+            if settings["layered_auto"] and settings["share_raw"]:
+                settings["speech_window"] = self._recent.window
+                settings["speech_tokens"] = self._recent.tokens
         if (
             use_models
             and settings["embedding_provider"]
@@ -870,10 +1061,45 @@ class PerspectiveMemoryPlugin(Star):
             pack, self.store, plan, ordered, raw, identity, settings, top_k, max_chars
         )
         mark_accessed = getattr(self.store, "mark_accessed", None)
-        if touch and mark_accessed:
-            await asyncio.to_thread(
-                mark_accessed, [row.get("id") for row in result.get("results", [])]
+        if result.get("speech"):
+            if not public_count and settings["layered_auto"] and settings["share_raw"] and not plan.start:
+                # Reuse the already scoped search; never query the transcript twice.
+                result["_recent_words"] = [r for r in raw if r["source"] == "astrbot"]
+            paths["speech"] = (
+                f"本人原话 · 命中 {result['counts']['raw']} 条 · 注入 {len(result['results'])} 条"
             )
+        else:
+            rows = result.get("results", [])
+            if settings["share_same_user"]:
+                for layer, label in (("private", "私聊记忆"), ("group", "群聊记忆")):
+                    if not plan.channel or plan.channel == layer:
+                        count = sum(
+                            row.get("layer") == layer
+                            and row["kind"] != "raw"
+                            and not row.get("recent_only")
+                            for row in rows
+                        )
+                        paths[layer] = f"{label} · 注入 {count} 条"
+                    if layer in plan.recent_layers:
+                        item = plan.recent_layers[layer]
+                        state = "无可用记录"
+                        if item:
+                            entry = next(
+                                (r for r in rows if r["id"] == item["id"]), None
+                            )
+                            state = (
+                                "预算未纳入"
+                                if not entry
+                                else "注入 1 条"
+                                if entry.get("recent_only")
+                                else "已在相关记忆中"
+                            )
+                        paths["latest_" + layer] = f"最近{label} · {state}"
+            if touch and mark_accessed:
+                await asyncio.to_thread(
+                    mark_accessed,
+                    [row.get("id") for row in rows if not row.get("recent_only")],
+                )
         result["paths"] = paths
         return result
 
@@ -1590,7 +1816,12 @@ class PerspectiveMemoryPlugin(Star):
                 return {"ok": False, "message": "请选择可用的服务商"}
         if self._batch_lock.locked():
             return {"ok": False, "message": "正在整理，完成后再保存设置"}
+        gates = ("live_context", "share_raw", "share_same_user")
+        if all(self._setting(k) for k in gates) != all(values[k] for k in gates):
+            values = {**values, "_live_since": time.time()}
         await asyncio.to_thread(self.store.set_settings, values)
+        if "_live_since" in values and not all(values[k] for k in gates):
+            self._recent.clear()
         self._recent.configure({k: values[k] for k in LIVE_DEFAULTS})
         self._reschedule.set()
         return {"ok": True}
@@ -2012,6 +2243,10 @@ class PerspectiveMemoryPlugin(Star):
         }
 
     async def api_injections(self):
+        # Reject scoped extension clients; raw prompts are dashboard-only.
+        username = str(getattr(request, "username", "") or "").strip()
+        if not username or username.startswith("api_key:"):
+            return {"ok": False, "message": "仅 AstrBot 管理面板可查看实际注入记录"}
         self._prune_live()
         persona = str(request.query.get("persona") or "")[:256]
         ref_raw = str(request.query.get("ref") or "")
@@ -2077,6 +2312,8 @@ class PerspectiveMemoryPlugin(Star):
                     "paths",
                     "live_tokens",
                     "live_limit",
+                    "disclosure",
+                    "reminder_text",
                 )
             }
             item["ref"] = ref_by_scope.get(identity, 0)

@@ -373,8 +373,13 @@ class Ledger:
         end="",
         intents=(),
         share_same_user=False,
+        channel="",
     ):
         filters, args = self._visibility_sql(scope, shared, share_same_user, "m")
+        # Limit each source independently, after the existing audience checks.
+        if channel:
+            filters += " AND m.audience_key LIKE ?"
+            args.append({"private": "dm:%", "group": "group:%"}[channel])
         filters += " AND m.status='active'"
         if not history:
             filters += " AND (m.expires_at='' OR m.expires_at>=?)"
@@ -425,6 +430,37 @@ class Ledger:
                             "is_core": False,
                         }
         return list(candidates.values())
+
+    def recent_memories(self, scope, channels, now):
+        """Fetch recent observations independently of topic scores and edit times."""
+        visible, args = self._ordinary_sql(scope, False, True, "m")
+        rows = []
+        with self._lock:
+            for channel in channels:
+                prefix = {"private": "dm:%", "group": "group:%"}[channel]
+                # Never use another group member as this speaker's continuity.
+                # Keep a small fallback if the newest row fails evidence checks.
+                rows.extend(
+                    unpack(row)
+                    for row in self.db.execute(
+                        f"""SELECT m.* FROM memories m WHERE {visible}
+                        AND m.user_id=? AND m.audience_key LIKE ?
+                        AND m.status='active' AND m.state='open' AND m.import_mode=''
+                        AND m.kind!='summary' AND m.is_core=0
+                        AND (m.expires_at='' OR m.expires_at>=?)
+                        AND m.observed_at BETWEEN ? AND ?
+                        ORDER BY m.observed_at DESC,m.rowid DESC LIMIT 4""",
+                        (
+                            *args,
+                            scope[4],
+                            prefix,
+                            time.strftime("%Y-%m-%d"),
+                            now - 86400,
+                            now,
+                        ),
+                    )
+                )
+        return rows
 
     def excluded_evidence(self, ids):
         if not ids:

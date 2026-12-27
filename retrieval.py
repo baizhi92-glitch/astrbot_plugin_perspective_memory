@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from dataclasses import dataclass
 
 
 def _terms(text: str) -> list[str]:
@@ -205,15 +206,274 @@ def time_range(query, today=None):
     return "", ""
 
 
+@dataclass(frozen=True)
+class SpeechQuery:
+    """Independent retrieval constraints; missing ones may come from a prior turn."""
+
+    channel: str
+    summary: bool
+    follow: bool
+    recent: bool
+    visibility: bool = False
+    dialogue: bool = False
+
+    def access_note(self):
+        scope = "完整私聊记录" if self.channel == "private" else "完整群记录"
+        return f"先说明本轮可见范围，仅凭已有片段，不能声称能读取{scope}。"
+
+
+def speech_ack(text):
+    """Only interjections and punctuation can interrupt a chain without ending it."""
+    return bool(
+        re.fullmatch(
+            r"(?:[嗯哦噢啊好唔呃呀诶哎哈欸]|好的|[？！!?，,。…~～\s]){1,10}", text
+        )
+    )
+
+
+# Recognize concepts anywhere in the utterance. A channel on its own is
+# neither a request to fetch its contents nor authorization to read them.
+_CHANNEL = re.compile(
+    r"私聊|私信|私下|单聊|一对一|好友消息|群聊|群组|群里|群中|群内|群消息|群对话|群记录|本群|这个群|那个群"
+)
+_RECORD = re.compile(
+    r"记录|消息|发言|原话|对话|聊天|内容|上句|上一句|那句话|上下文|聊的|说的话|发的"
+)
+_SOURCE = re.compile(
+    r"(?:私聊|私信|单聊|群聊|群组)(?:里面?|中|内|的|记忆|记录|消息|提到|说过)|"
+    r"(?:只查|只看|只搜|仅限|只要|只说|只回忆)(?:群聊|私聊|私信|单聊)|群里|群中|群内|本群"
+)
+
+
+def _unquoted(text):
+    return re.sub(r"“[^”]*”|「[^」]*」|\"[^\"]*\"", "", text)
+
+
+def _channels(body):
+    return {
+        "private" if part.startswith(("私", "单", "一", "好")) else "group"
+        for part in _CHANNEL.findall(body)
+    }
+
+
+def memory_channel(text):
+    """Narrow a topic search only for an explicit, unambiguous source."""
+    body = _unquoted(text)
+    channels = _channels(body)
+    return next(iter(channels)) if len(channels) == 1 and _SOURCE.search(body) else ""
+
+
+# Public disclosure is opt-in. Parse a complete, first-person directive, not
+# keywords discovered in history, a quoted message, or a conversational guess.
+_GROUP_DEST = r"(?:在|到)(?:这个群里?|本群|群里|群内|群聊里?)"
+_PUBLISH = (
+    rf"(?:请|麻烦)?(?:你)?(?:我(?:同意|允许|授权)(?:你)?|可以|请)?"
+    rf"(?:直接)?{_GROUP_DEST}(?:直接)?(?:公开|复述|说出来|回答|说)"
+)
+_OWN_DM = (
+    r"(?:(?:我|本人)(?:刚才|刚刚|刚|最近|今天|昨天|前天|上次)?(?:在|的|和你|跟你)?|"
+    r"(?:刚才|刚刚|刚|最近|今天|昨天|前天)(?:我|本人)(?:在|的)?)"
+    r"(?:私聊|私信|单聊)(?:里|中|里面)?(?:给你|对你|跟你|和你)?"
+)
+_UTTERANCE = (
+    r"(?:(?:说|发|问|讲|聊)(?:了|过|的|你|给你|是){0,3}(?:什么|啥)(?:来着)?|"
+    r"(?:说|发|问|讲|聊)?(?:过|了)?的?(?:原话|内容|消息|那句话|话)?)"
+)
+_AMOUNT = re.compile(r"(?:最后|最近|刚才|上)?([一二两三四五1-5])(?:条|句)")
+
+
+def public_quote_request(text):
+    """Return a bounded own-words lookup, never a durable permission."""
+    if not text or len(text) > 100 or "\n" in text:
+        return None
+    value = re.sub(r"[ \t\u3000]", "", text).rstrip("。！!~～")
+    counts = _AMOUNT.findall(value)
+    if len(counts) > 1 or (
+        value.endswith(("?", "？")) and not re.search("什么|啥", value)
+    ):
+        return None
+    value = _AMOUNT.sub("", value)
+    body = rf"{_OWN_DM}{_UTTERANCE}"
+    if not re.fullmatch(
+        rf"(?:{_PUBLISH}[：:，,]?(?:一下)?(?:把)?{body}[？?]?|"
+        rf"{body}[，,。？?；;]*{_PUBLISH}|"
+        rf"(?:请|麻烦)?(?:你)?把{body}(?:公开|发|说|复述){_GROUP_DEST})",
+        value,
+    ):
+        return None
+    dates = re.findall("今天|昨天|前天", value)
+    count = (
+        int(counts[0].translate(str.maketrans("一二两三四五", "122345")))
+        if counts else 1
+    )
+    return f"我{dates[0] if dates else '刚才'}在私聊说了什么", count
+
+
+_ACCESS = re.compile(
+    r"(?:能|可以|会|是否|有没).{0,6}(?:看|读|查|接收|获取|访问|收到|同步|回忆|记住)|"
+    r"(?:看|读|查|收|听|搜|接|调|翻)(?:得|不)?(?:到|见|出来)"
+)
+_SAY = r"(?:说|讲|发(?!现|生|展)|聊|提|问|留言|打字)"
+_WHAT = re.compile(
+    _SAY + r"(?:了|过|的|是|些|到|点|哪几){0,5}(?:什么|啥|哪些|哪句|哪条|哪几)"
+)
+_ADDRESSEE = re.compile(
+    r"(?<=问)(了|过)?你(?=(?:了|过|些){0,2}(?:什么|啥|哪些|哪句|哪条|哪几))"
+)
+_OTHER = re.compile(
+    r"别人|其他人|群友|大家|他们|她们|对方|所有人|谁(?:说|发|讲)|"
+    r"[你他她](?:刚才|刚刚|昨天|之前|在|里面|里|中|都|还|又|自己|的|跟我|对我){0,6}(?:说了|说过|发了|讲了|问了|原话|消息|发言)"
+)
+_NON_RECALL = re.compile(
+    r"群公告|群主|管理员|群成员|群精华|群文件|禁言|撤回|转发|踢人|删(?:除|掉)|清空|导入|导出|备份|"
+    r"权限|配置|开关|设置|怎么(?:用|开|关|改|做)|截图|图片|视频|文件|链接|网页|天气|翻译|"
+    r"不(?:要|用|许|想)(?:再)?(?:查|找|提|说|看|回忆)|(?:换|另一个).{0,3}话题|"
+    r"什么意思|啥意思|什么含义|为何|为什么|为啥|怎么样|怎么理解|怎么看|怎么想|怎么评价"
+)
+
+
+def speech_query(text):
+    """Classify by combinations of signals, never by matching a whole question."""
+    if not text or len(text) > 240 or text.lstrip().startswith(("/", "／")):
+        return None
+    text = re.sub(r"\s+", "", text)
+    body = _unquoted(text)
+    channels = _channels(body)
+    if len(channels) > 1 or _NON_RECALL.search(body):
+        return None
+    channel = next(iter(channels), "")
+    plain = _CHANNEL.sub("", body)
+    subject = re.sub(r"(?:跟|和|对|给|向)你", "", plain)
+    if _OTHER.search(subject) or re.search(
+        r"@|我们(?:群|班|公司)|(?:他|她|谁)的", plain
+    ):
+        return None
+    recent = bool(re.search(r"刚才|刚刚|刚发|刚说|方才|上条|上一条|上一句", plain))
+    summary = bool(re.search(r"总结|概括|梳理|回顾|归纳|整理一下", plain))
+    record = bool(
+        _RECORD.search(plain) or re.search("群消息|群记录|群对话|好友消息", body)
+    )
+    access = bool(
+        _ACCESS.search(plain)
+        or (record and re.search(r"记得|记不记得|有印象|知道", plain))
+    )
+    ask = bool(
+        re.search(
+            r"[?？]|[吗么嘛]|什么|啥|哪些|哪句|哪条|有没|能否|是否|能不能|到不|见不|来着",
+            plain,
+        )
+    )
+    request = bool(
+        re.search(r"回忆|复述|告诉|查查|找找|帮我|列出|翻翻|说说|看看|确认|试试", plain)
+    )
+    speaker = re.sub(
+        r"帮我|给我|告诉我|让我|替我|我想知道|我想问|我想看看", "", subject
+    )
+    if channel or recent:
+        speaker = _ADDRESSEE.sub(r"\1", speaker)
+    own = re.search(r"(?:我|本人|咱)(?!们)", speaker)
+    speech = bool(re.search(_SAY, re.sub(r"聊天|聊的|发言|请问", "", speaker)))
+    content = own and _WHAT.search(speaker, own.end())
+    # A shared conversation is different from quoting just the user's words.
+    # Require both a participant signal and a request about past dialogue.
+    participants = re.search(r"我们|咱们|我(?:和|跟|与)你|你(?:和|跟|与)我", plain)
+    past = recent or re.search(
+        r"刚|之前|先前|上次|方才|[昨前]天|(?:讲|说|聊)(?:到|过|了)", plain
+    )
+    if participants and (
+        (past and re.search(r"(?:讲|说|聊)[了过到的些点是]{0,5}(?:什么|啥|哪)", plain))
+        or (record and (request or access or summary) and (channel or recent))
+    ):
+        return SpeechQuery(channel, summary, False, recent, dialogue=True)
+    # A named channel and an omitted speaker can refer to the sender. Do not
+    # infer that identity when a name, another subject or a topic is present.
+    if channel and not own and (what := _WHAT.search(speaker)):
+        prefix = speaker[: what.start()]
+        suffix = speaker[what.end() :]
+        if re.fullmatch(
+            r"(?:刚才|刚刚|之前|刚|在|那|还|记得|知道|到底|里|面|头|[,，]){0,12}",
+            prefix,
+        ) and re.fullmatch(
+            r"(?:问题|内容|来着|了|吗|呢|啊|呀|[？?。！!]){0,6}", suffix
+        ):
+            return SpeechQuery(
+                channel, summary, False, True, dialogue=what[0].startswith("聊")
+            )
+    quote = bool(re.search(r"复述|原话|上句|上一句|那句话|上一条|哪句|哪条", plain))
+    # The current subject is a continuity question, not a literal quote.
+    if (
+        not channel
+        and not recent
+        and re.search(r"我(?:正在|在|想|要|该|能)(?:说|讲|聊)", plain)
+    ):
+        return None
+
+    if content or (
+        own and ((speech or record) and summary or quote and (ask or request))
+    ):
+        return SpeechQuery(channel, summary, False, recent)
+    if (
+        channel
+        and access
+        and (ask or request)
+        and (own or not speech)
+        and not re.search(r"(?:什么|啥|哪个|哪些|谁)(?!时候)", plain)
+    ):
+        return SpeechQuery(channel, summary, False, recent, visibility=True)
+
+    # Ellipses only become speech lookups when an earlier same-sender query
+    # supplies the missing subject. Standalone examples stay in normal chat.
+    examples = re.search(
+        r"比如|举例|举.{0,3}例子|例如|具体点|具体一点|详细点|展开说|哪几条|还有呢|原话呢",
+        plain,
+    )
+    if len(plain) <= 42 and (
+        (
+            len(plain) < 14
+            and re.search(r"呢|呐|换成|改成", plain)
+            and (channel or time_range(plain)[0])
+        )
+        or (examples and len(plain) <= 14)
+        or (
+            record
+            and (ask or request)
+            and re.search(r"刚才|上面|确认|那些|这些|那几|具体|哪几|刚说", plain)
+        )
+    ):
+        return SpeechQuery(channel, summary, True, recent)
+    return None
+
+
+_CASUAL = re.compile(
+    r"你好|哈喽|早安|晚上好|晚安|哈哈+|嗯+|哦+|好[的呀]?|行|知道了|在吗|谢谢你?|hi|hello|[^\w]+",
+    re.IGNORECASE,
+)
+RESET_TOPIC = re.compile(
+    r"^(?:算了|不说这个|不聊这个|换(?:个|一个|下)?话题|说点别的|另一个问题|先不聊|不继续了)"
+)
+
+
+def casual_message(text):
+    return bool(_CASUAL.fullmatch(text.strip("！？~。! ?")))
+
+
 class QueryPlan:
     """Keep time, intent and literal matches distinct from query expansion."""
 
     def __init__(self, query, context=""):
         self.text = query.strip()[-1200:]
+        self.speech = speech_query(self.text)
+        self.channel = memory_channel(self.text)
+        self.long_term_only = False
+        self.recent_layers = {}
         self.start, self.end = time_range(self.text)
         self.history = bool(
             HISTORY.search(self.text)
             and not re.search("现在|目前|如今|最新", self.text)
+            and not re.search(
+                r"(?:按|照|沿用|接着|继续)(?:照|着|用)?(?:之前|以前|原来|原先|上次)",
+                self.text,
+            )
         )
         self.first = bool(re.search("第一次|最初|最早|一开始", self.text))
         self.intents = [
@@ -227,19 +487,17 @@ class QueryPlan:
         )
         self.query = self.text + (" " + context[-140:] if self.follow else "")
         self.focus = FILLERS.sub(" ", self.query).strip()
+        if self.channel:
+            self.focus = re.sub(
+                r"只查|只看|只搜|仅限|只回忆", " ", _CHANNEL.sub(" ", self.focus)
+            ).strip()
         self.generic = bool(
             re.search(
                 "还记得我吗|我是谁|我的信息|了解我|关于我|记住了什么|你记得什么",
                 self.text,
             )
         )
-        self.casual = bool(
-            re.fullmatch(
-                r"你好|哈喽|早安|晚上好|晚安|哈哈+|嗯+|哦+|好[的呀]?|行|知道了|在吗|谢谢你?|hi|hello|[^\w]+",
-                self.text.strip("！？~。! ?"),
-                re.IGNORECASE,
-            )
-        )
+        self.casual = casual_message(self.text)
         self.direct = [
             term for term in query_terms(self.focus) if len(term) > 1 or term.isdigit()
         ]
