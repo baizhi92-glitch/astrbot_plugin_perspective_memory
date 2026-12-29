@@ -23,21 +23,22 @@ def room(group, *, user="alice", scope="group", cid="c1", persona="girl"):
 
 
 def live(clock):
-    return RecentContext(LIVE_DEFAULTS, clock=lambda: clock[0])
+    return RecentContext(LIVE_DEFAULTS, clock=lambda: clock[0], sharing=lambda: True)
 
 
-def test_routes_relevant_cross_group_context_and_limits_tokens():
+def test_routes_relevant_group_to_private_context_but_never_between_groups():
     now = [1000.0]
     cache = live(now)
     cache.remember(room("g1"), "a1", "我最近在学陶艺")
     cache.remember(room("g1"), "a1", reply="拉坯时手要稳")
-    result = cache.select(room("g2"), "刚才聊的陶艺", mid="a2")
+    assert not cache.select(room("g2"), "刚才聊的陶艺", mid="a2").text
+    result = cache.select(room("", scope="private"), "刚才聊的陶艺", mid="a2")
     assert "拉坯时手要稳" in result.text
     assert "当前用户" in result.text
     assert 0 < estimate_tokens(result.text) <= LIVE_DEFAULTS["live_tokens"]
     assert result.rows[0]["kind"] == "recent"
     now[0] += 1801
-    assert cache.select(room("g2"), "刚才聊的陶艺", mid="a3").text == ""
+    assert cache.select(room("", scope="private"), "刚才聊的陶艺", mid="a3").text == ""
 
 
 def test_dm_isolation_persona_boundary_and_ambiguous_topic():

@@ -10,6 +10,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import date
 
+from .core import attribute_key
 from .ledger import KINDS, expired
 from .recent import estimate_tokens
 from .reflection import boundary, same_user_allowed
@@ -229,6 +230,20 @@ def gather(store, query, scope, settings, exclude_id=None, semantic=()):
     ):
         plan.recent_layers = dict.fromkeys(channels)
         background = store.recent_memories(scope, channels, time.time())
+    keys = {
+        key
+        for m in candidates + background
+        if (key := attribute_key(m)) and not m.get("history")
+    }
+    if keys and (shared or share_same_user):
+        known = {m["id"] for m in candidates if not m.get("history")}
+        candidates.extend(
+            item
+            for item in store.attribute_peers(
+                scope, shared, share_same_user, keys, plan.channel
+            )
+            if item["id"] not in known
+        )
     ids = {
         eid for item in candidates + views + background for eid in item["evidence_ids"]
     }
@@ -278,13 +293,48 @@ def gather(store, query, scope, settings, exclude_id=None, semantic=()):
             )
         )
         safe.append(m)
+    # Reconcile after checking every evidence boundary. Never write a private
+    # correction to a group record or suppress it for a different audience.
+    plan.superseded_ids = set()
+    if keys:
+        latest = {}
+        for m in sorted(
+            safe,
+            key=lambda r: (r["observed_at"], max(r["evidence_ids"]), r["updated_at"]),
+        ):
+            key = attribute_key(m)
+            if key and not m.get("history") and m["state"] == "open" and not expired(m):
+                latest[key] = m
+        current = []
+        for m in safe:
+            winner = latest.get(attribute_key(m))
+            if not winner or winner is m or m.get("history"):
+                current.append(m)
+            elif plan.history or plan.start or plan.first:
+                current.append({**m, "history": True, "is_core": False})
+            else:
+                plan.superseded_ids.update(m["evidence_ids"])
+        safe = current
+        for winner in latest.values():
+            plan.superseded_ids.difference_update(winner["evidence_ids"])
+        blocked.update(plan.superseded_ids)
+        for layer, row in plan.recent_layers.items():
+            if row and blocked.intersection(row["evidence_ids"]):
+                plan.recent_layers[layer] = None
+        safe = [
+            m
+            for m in safe
+            if m["kind"] != "summary" or not blocked.intersection(m["evidence_ids"])
+        ]
     for item in views:
         own = item["kind"] == "self_view"
         if not own:
             if share_same_user:
-                if not str(scope[3]).startswith("group:") and item["audience_keys"] != [
-                    f"{scope[3]}|{scope[4]}"
-                ] and not evidence_allowed(item, sources, scope, share_same_user=True):
+                if (
+                    not str(scope[3]).startswith("group:")
+                    and item["audience_keys"] != [f"{scope[3]}|{scope[4]}"]
+                    and not evidence_allowed(item, sources, scope, share_same_user=True)
+                ):
                     continue
                 if str(scope[3]).startswith("group:") and not (
                     any(key.startswith(scope[3] + "|") for key in item["audience_keys"])
@@ -366,7 +416,10 @@ def gather(store, query, scope, settings, exclude_id=None, semantic=()):
             if not plan.history
             else set()
         )
-        raw = [e for e in raw if e["id"] != exclude_id and e["id"] not in blocked_raw]
+        raw = [
+            e for e in raw if e["id"] != exclude_id
+            and e["id"] not in blocked_raw and e["id"] not in plan.superseded_ids
+        ]
         if plan.residence:
             moved = [
                 e
@@ -474,6 +527,7 @@ def rank(plan, candidates, semantic=None, reranked=None):
         scores[key] = base
         pool[key] = {
             **m,
+            "_targeted": not plan.casual and not plan.history and not plan.generic and relevant,
             "reasons": reasons,
             "_terms": set(_terms(text)),
             "_matched": relevant or dated or (plan.generic and not m.get("view")),
@@ -799,6 +853,7 @@ def pack(store, plan, ranked, raw, scope, settings, limit, budget):
         diagnostic = {
             "id": m["id"],
             "kind": m["kind"],
+            "targeted_core": bool(m["is_core"] and m.get("_targeted")),
             "layer": m.get("layer", ""),
             "recent_only": bool(m.get("recent_only")),
             "reasons": m["reasons"],
@@ -846,7 +901,7 @@ def pack(store, plan, ranked, raw, scope, settings, limit, budget):
         end = 5 if settings["share_raw"] else 7
         blocked = store.excluded_evidence(anchors) if not plan.history else set()
         for row in store.evidence(anchors):
-            if row["id"] in blocked or row["role"] == "import":
+            if row["id"] in blocked or row["id"] in getattr(plan, "superseded_ids", ()) or row["role"] == "import":
                 continue
             if settings.get("share_same_user") and settings["share_raw"]:
                 visible = same_user_allowed(row, scope)
@@ -895,7 +950,11 @@ def pack(store, plan, ranked, raw, scope, settings, limit, budget):
             r"[?？]|吗$|哪里|多少|是什么|哪天|是谁|怎么做", top["content"]
         ):
             pair = store.paired_reply(top["id"])
-            if pair and pair["id"] not in {row[1]["id"] for row in matches[:2]}:
+            if (
+                pair
+                and pair["id"] not in getattr(plan, "superseded_ids", ())
+                and pair["id"] not in {row[1]["id"] for row in matches[:2]}
+            ):
                 matches = [m for m in matches if m[1]["id"] != pair["id"]]
                 matches.insert(1, (score, pair, ["同轮问答"]))
     for score, e, reasons in matches[: 5 if plan.detail else 3]:
@@ -908,7 +967,13 @@ def pack(store, plan, ranked, raw, scope, settings, limit, budget):
                     if e["role"] == "assistant"
                     else str(e.get("speaker_name") or "对方")
                 )
-                + ("（群聊）" if e.get("scope") == "group" else "（私聊）" if settings.get("share_same_user") else ""),
+                + (
+                    "（群聊）"
+                    if e.get("scope") == "group"
+                    else "（私聊）"
+                    if settings.get("share_same_user")
+                    else ""
+                ),
                 excerpt(e["content"], plan.query),
             ],
             {

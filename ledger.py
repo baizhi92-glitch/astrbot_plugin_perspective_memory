@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from .core import DAY, attribute_key, decision, expired
 from .reflection import boundary, same_user_allowed
 from .retrieval import _terms
 
@@ -50,6 +51,10 @@ FIELDS = (
     "expires_at",
     "is_core",
     "core_policy",
+    "core_vote",
+    "core_note",
+    "core_turns",
+    "core_retired_at",
     "status",
     "evidence_ids",
     "reason",
@@ -80,37 +85,22 @@ def unpack(row):
 
 
 def automatic_core(item):
-    if item["core_policy"] != "auto":
-        return item["core_policy"] == "pinned"
-    return (
-        item["kind"] != "summary"
-        and item["state"] == "open"
-        and item["confidence"] >= 0.8
-        and (
-            item["importance"] >= 0.87
-            or (item["importance"] >= 0.74 and len(item["evidence_ids"]) >= 3)
-        )
-    )
-
-
-def expired(item):
-    return bool(
-        (item["expires_at"] and item["expires_at"] < time.strftime("%Y-%m-%d"))
-        or (item.get("import_until") and item["import_until"] <= time.time())
-    )
+    return decision(item)[0]
 
 
 def fade_percent(item, forget_days, now=None):
     """Return ordinary-memory decay progress; protected core memories never fade."""
     if item.get("is_core") or item.get("core_policy") == "pinned":
         return 0
-    if expired(item):
-        return 100
     now = time.time() if now is None else now
+    if expired(item, now):
+        retired = item.get("core_retired_at") or 0
+        return 99 if retired and now - retired < 30 * DAY else 100
     last = max(
         float(item.get("updated_at") or 0),
         float(item.get("observed_at") or 0),
         float(item.get("last_accessed_at") or 0),
+        float(item.get("core_retired_at") or 0),
     )
     days = max(30, int(forget_days)) * (0.5 + max(0.0, min(1.0, float(item.get("importance") or 0))))
     return min(100, max(0, round((now - last) / (days * 86400) * 100)))
@@ -162,12 +152,59 @@ class Ledger:
             (uuid.uuid4().hex, old["id"], encode(old), reason, now, old["id"]),
         )
 
+    def _turn_count(self, item):
+        ignored = set(item.get("_suppressed", ()))
+        ids = [eid for eid in item.get("evidence_ids", ()) if eid not in ignored]
+        return self.db.execute(
+            """SELECT count(DISTINCT CASE WHEN turn_key='' THEN 'id:'||id
+            ELSE 'turn:'||turn_key END) FROM episodes
+            WHERE id IN (SELECT value FROM json_each(?)) AND role IN ('user','assistant')""",
+            (encode(ids),),
+        ).fetchone()[0]
+
+    def _assign_core(self, item, previous, now, cause=""):
+        item.setdefault("core_vote", 0)
+        item.setdefault("core_note", "")
+        item.setdefault("core_retired_at", 0)
+        item["core_turns"] = self._turn_count(item)
+        selected, reason = decision(item, now)
+        prior = bool(previous and previous["is_core"])
+        item["is_core"] = selected
+        if selected:
+            item["core_retired_at"] = 0
+        elif prior:
+            item["core_retired_at"] = now
+        if (
+            selected != prior
+            or cause
+            or (previous and previous["core_policy"] != item.get("core_policy", "auto"))
+        ):
+            self.db.execute(
+                "INSERT INTO core_changes(record_id,selected,reason,created_at) VALUES(?,?,?,?)",
+                (item["id"], selected, cause or reason, now),
+            )
+
+    def core_history(self, record_id):
+        """List decisions separately from revisions of a fact or opinion."""
+        with self._lock:
+            return [
+                dict(r, evidence_ids=json.loads(r["evidence_ids"]))
+                for r in self.db.execute(
+                    "SELECT selected,reason,created_at,evidence_ids FROM core_changes WHERE record_id=? ORDER BY seq DESC",
+                    (record_id,),
+                )
+            ]
+
     def _write_memory(self, item):
         # Snapshots from earlier versions have only the searchable claim.
         item.setdefault("narrative", "")
         item.setdefault("import_mode", "")
         item.setdefault("import_until", 0.0)
         mid = item["id"]
+        previous = self.db.execute(
+            "SELECT is_core,core_policy FROM memories WHERE id=?", (mid,)
+        ).fetchone()
+        self._assign_core(item, previous, item["updated_at"])
         values = [
             encode(item[k]) if k in ("tags", "evidence_ids") else item[k]
             for k in FIELDS
@@ -269,7 +306,10 @@ class Ledger:
                 "evidence_ids": merged,
                 "_suppressed": self._suppressed(old),
                 "tags": list(dict.fromkeys(old["tags"] + item["tags"]))[:12],
-                "confidence": max(old["confidence"], item["confidence"]),
+                "importance": item["importance"],
+                "confidence": item["confidence"],
+                "core_vote": 0,
+                "core_note": "",
             }
         else:
             if old:
@@ -286,7 +326,6 @@ class Ledger:
                 "status": "retracted" if action == "retract" else "active",
             }
         record.update(updated_at=now, observed_at=max(e["created_at"] for e in rows))
-        record["is_core"] = automatic_core(record)
         self._write_memory(record)
         return record["id"]
 
@@ -335,9 +374,11 @@ class Ledger:
                 raise ConcurrentEdit("同一属性还有生效中的新记忆，请先归档该条")
             now = time.time()
             self._archive_memory(item, edited["reason"], now)
-            edited.update(
-                updated_at=now, origin="manual", is_core=automatic_core(edited)
-            )
+            edited.update(updated_at=now, origin="manual")
+            if not restore_id and any(
+                edited[key] != item[key] for key in ("claim","subject","importance","confidence")
+            ):
+                edited.update(core_vote=0, core_note="")
             if not restore_id:
                 edited["_suppressed"] = (
                     edited["evidence_ids"]
@@ -360,6 +401,21 @@ class Ledger:
                         scope,
                     )
                 )
+        return found
+
+    def review_imports(self, scopes):
+        """Only expose currently visible auto imports for provenance-aware review."""
+        found = []
+        with self._lock:
+            for owner in {scope[:6] for scope in scopes if scope[4]}:
+                rows = self.db.execute(
+                    """SELECT * FROM memories WHERE persona_id=? AND platform=? AND bot_id=?
+                    AND audience_key=? AND user_id=? AND session_id=? AND import_mode<>''
+                    AND core_policy='auto' AND status='active' AND kind<>'summary'
+                    AND is_core=1 ORDER BY observed_at DESC LIMIT 48""",
+                    owner,
+                )
+                found.extend(item for row in rows if not expired(item := unpack(row)))
         return found
 
     def scoped_candidates(
@@ -430,6 +486,30 @@ class Ledger:
                             "is_core": False,
                         }
         return list(candidates.values())
+
+    def attribute_peers(self, scope, shared, same_user, keys, channel):
+        """Include corrections even if they missed all keyword and core cutoffs."""
+        where, args = self._visibility_sql(scope, shared, same_user)
+        args.append(encode(list({k[3] for k in keys})))
+        with self._lock:
+            rows = self.db.execute(
+                f"""SELECT m.* FROM memories m WHERE {where}
+                AND m.user_id IN (SELECT value FROM json_each(?))
+                AND m.status='active' AND m.slot<>'' AND m.state='open'
+                AND (m.expires_at='' OR m.expires_at>=?)""",
+                (*args, time.strftime("%Y-%m-%d")),
+            )
+            return [
+                item
+                for row in rows
+                if attribute_key(item := unpack(row)) in keys
+                and (
+                    not channel
+                    or item["audience_key"].startswith(
+                        "dm:" if channel == "private" else "group:"
+                    )
+                )
+            ]
 
     def recent_memories(self, scope, channels, now):
         """Fetch recent observations independently of topic scores and edit times."""
@@ -698,7 +778,8 @@ class Ledger:
             )
             args.extend([q] * 4)
         if filters == "core":
-            where.append("is_core=1")
+            where.append("is_core=1 AND (expires_at='' OR expires_at>=?) AND (import_until=0 OR import_until>?)")
+            args.extend((time.strftime("%Y-%m-%d"), time.time()))
         elif filters == "open":
             where.append("kind IN ('commitment','project') AND state='open'")
         elif filters == "expired":
@@ -895,7 +976,7 @@ class Ledger:
                 opinions = [
                     self._opinion_row(row)
                     for row in self.db.execute(
-                        f"""SELECT o.*,e.created_at AS observed_at FROM opinions o
+                        f"""SELECT o.*,o.updated_at AS observed_at FROM opinions o
                             JOIN episodes e ON e.id=json_extract(o.evidence_ids,'$[0]')
                             WHERE {' AND '.join(opinion_where)}
                             ORDER BY o.updated_at DESC""",

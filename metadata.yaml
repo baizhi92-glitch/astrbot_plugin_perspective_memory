@@ -1,7 +1,7 @@
 name: astrbot_plugin_perspective_memory
 display_name: 爱：天空覆层的观测者
 author: local
-version: 2.10.0
+version: 2.11.2
 desc: 第一人称记忆与印象、跨会话即时上下文、记忆导入、记忆图谱与实际注入可视化。
 astrbot_version: ">=4.30.4"
 views:

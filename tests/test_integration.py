@@ -1166,6 +1166,88 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.opinions()), 1)
         self.assertEqual(self.store.pending_personas(), [])
 
+    async def test_manual_toggle_recovers_opinion_vote_without_inheriting_pin(self):
+        await self.ready()
+        v = next(o for o in self.store.opinions() if o["kind"] == "other_view")
+        for policy, confidence, core in (
+            ("pinned", 0.5, True),
+            ("auto", 0.5, False),
+            ("excluded", 0.95, False),
+            ("auto", 0.95, True),
+        ):
+            response = await self.call(
+                "edit", {**v, "core_policy": policy, "confidence": confidence}
+            )
+            self.assertTrue(response["ok"], response)
+            v = self.store.opinion(v["id"])
+            self.assertEqual(v["is_core"], core)
+            ids = [
+                m["id"]
+                for m in (await self.plugin.search("你好", self.e.session(), 6, 3200))[
+                    "results"
+                ]
+            ]
+            self.assertEqual(v["id"] in ids, core)
+        response = await self.call("detail", query={"id": v["id"]})
+        self.assertTrue(response["core_changes"])
+        self.assertIn("人格", response["item"]["core_reason"])
+
+    async def test_import_challenge_only_retires_old_record_and_can_restore_it(self):
+        from astrbot_plugin_perspective_memory.ledger import SCOPE
+        from test_companion_import import BASE, CompanionMigration, P, portable
+
+        imp = CompanionMigration()
+        imp.store = self.store
+        imp.folder = self.plugin.data_dir
+        entry = dict(
+            BASE, importance=0.95, metadata={"core_memory": True, "persona_id": P[0]}
+        )
+        self.assertEqual(
+            imp.import_rows(source="jsonl", file=portable(entry))["core"], 1
+        )
+        m = self.store.listing()[0][0]
+        for role, text in [("user", "我不再喜欢桂花乌龙了"), ("assistant", "记住了")]:
+            self.store.record_episode(
+                dict(
+                    zip(SCOPE, P),
+                    event_key=role,
+                    scope="private",
+                    role=role,
+                    content=text,
+                    speaker_id=P[4] if role == "user" else P[2],
+                    turn_key="correction",
+                )
+            )
+
+        def answer(prompt):
+            data = json.loads(prompt)
+            self.assertTrue(data["current_memories"][0]["imported"])
+            self.assertNotIn(BASE["evidence"], prompt)
+            e = data["episodes"][0]
+            review = {
+                "id": m["id"],
+                "decision": "supersede",
+                "evidence_ids": [e["id"]],
+                "quote": e["content"],
+                "reason": "他亲口告诉我不喜欢了",
+            }
+            return json.dumps({"updates": [], "core_reviews": [review]})
+
+        self.ctx.reply_factory = answer
+        self.assertTrue((await self.plugin.run_nightly())["ok"])
+        detail = await self.call("detail", query={"id": m["id"]})
+        self.assertEqual(detail["item"]["status"], "archived")
+        self.assertEqual(detail["core_changes"][0]["evidence_ids"], [2])
+        self.assertNotIn(BASE["content"], imp.recall())
+        restored = self.store.change_memory(
+            m["id"],
+            detail["item"]["updated_at"],
+            {},
+            detail["versions"][0]["id"],
+        )
+        self.assertTrue(restored["is_core"])
+        self.assertIn(BASE["content"], imp.recall())
+
     async def test_manual_policy_and_versions(self):
         await self.ready()
         snap = await self.call("snapshot")
@@ -1455,6 +1537,108 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertNotIn("海边有晚霞", await self.recall(cid="c2"))
+
+    async def test_companion_uses_recent_group_within_budget_and_logs_actual_reads(self):
+        clock = [100.0]
+        self.plugin._recent.clock = lambda: clock[0]
+        self.store.set_settings({"share_raw": True, "share_same_user": True})
+        self.e.reply("我选那只青瓷杯")
+        await self.plugin.after_message_sent(self.e)
+        await self.plugin.on_group_message(Event(mid="aside", text="旁观的闲谈"))
+        await self.plugin.after_message_sent(Event(user="bob", text="别人的秘密"))
+        dm = Event(group="", cid="dm")
+        bridge = self.plugin.perspective_memory.for_conversation("dm")
+        options = {
+            "query": "重要核心记忆，以及与当前话题和有效任务相关的经历与观点",
+            "session_context": dm.session(recent_proactive=True, recent_mid="companion:abc"),
+        }
+        clock[0] += 1200
+        preview = await bridge.compose_context(**options, touch=False)
+        self.assertIn("我选那只青瓷杯", preview)
+        self.assertNotIn("旁观的闲谈", preview)
+        self.assertNotIn("别人的秘密", preview)
+        self.assertFalse(self.plugin._injection_log)
+        self.assertLessEqual(len(await bridge.compose_context(**options, max_chars=110, touch=False)), 110)
+        actual = await bridge.compose_context(**options)
+        self.assertEqual(actual, preview)
+        entry, = (await self.call("injections"))["items"]
+        self.assertEqual(entry["origin"], "autonomous_companion")
+        self.assertEqual(entry["injected_text"], actual)
+        self.assertEqual(entry["results"][0]["layer"], "group")
+        self.assertLessEqual(entry["live_tokens"], 800)
+        self.assertEqual(entry["chars"], len(actual))
+        self.assertNotIn(options["query"], str(entry))
+        self.assertIn("已回应", actual)
+        options["session_context"]["recent_history"] = [
+            {"role": "user", "content": self.e.text},
+            {"role": "assistant", "content": "我选那只青瓷杯"},
+        ]
+        self.assertNotIn("青瓷杯", await bridge.compose_context(**options, touch=False))
+        options["session_context"]["recent_history"] = []
+        for key in ("share_raw", "share_same_user"):
+            self.store.set_settings({key: False})
+            self.assertNotIn("青瓷杯", await bridge.compose_context(**options, touch=False))
+            self.store.set_settings({key: True})
+        clock[0] += 601
+        self.assertFalse((await self.call("injections"))["items"])
+        self.assertNotIn("青瓷杯", await bridge.compose_context(**options, touch=False))
+        self.assertEqual(self.ctx.calls, 0)
+
+    async def test_companion_delivery_can_be_continued_but_never_as_user_speech(self):
+        self.store.set_settings({"share_raw": True, "share_same_user": True})
+        dm = Event(group="")
+        bridge = self.plugin.perspective_memory.for_conversation("c1")
+        for mid, content in (("1", "我想带你去看展"), ("2", "有两个展馆可选"), ("2", "有两个展馆可选")):
+            await bridge.record_visible_turn(
+                role="assistant", content=content, scope="private",
+                session_id=dm.unified_msg_origin, user_id=dm.user,
+                metadata={"bot_id": "b1", "persona_id": "香夜梨", "turn_key": "run"},
+                message_id=mid,
+            )
+        self.assertEqual(self.store.episode_count(), 2)
+        for restart in (False, True):
+            if restart:
+                self.plugin._recent.rooms.clear()
+                await self.plugin.initialize()
+            block = self.plugin._recent.select(self.e.session(), "继续", touch=False)
+            self.assertEqual(block.text.count("有两个展馆可选"), 1)
+            self.assertIn("我想带你去看展", block.text)
+            self.assertIn("不复述私聊", block.text)
+            self.assertTrue(all(row["fields"][2] == "我" for row in block.rows))
+            for other in (Event(user="bob"), Event(persona="其他人格")):
+                self.assertFalse(self.plugin._recent.select(other.session(), "继续").text)
+            self.assertNotIn("展馆", self.plugin._recent.select(self.e.session(), "我在私聊说了什么").text)
+            req = SimpleNamespace(system_prompt="")
+            await self.plugin.on_llm_request(
+                Event(mid=f"view-{restart}", text="我们刚才在私聊聊了什么"), req
+            )
+            self.assertIn("有两个展馆可选", req.system_prompt)
+            trace = self.plugin._injection_log[0]
+            self.assertTrue(all(r["fields"][2] == "机器人" for r in trace["results"]))
+            self.assertEqual(trace["context"], req.system_prompt)
+            self.assertEqual(self.store.episode_count(), 2)
+        self.assertEqual(self.ctx.calls, 0)
+
+    async def test_companion_prefers_newer_local_chat_and_respects_a_shorter_window(self):
+        self.store.set_settings({"share_raw": True, "share_same_user": True})
+        tick = [1000.0]
+        self.plugin._recent.clock = lambda: tick[0]
+        dm = Event(group="", cid="dm")
+        bridge = self.plugin.perspective_memory.for_conversation("dm")
+        ctx = dm.session(recent_proactive=True, recent_mid="companion:abc")
+        await self.plugin.after_message_sent(self.e)
+        tick[0] += 30
+        short = {**main.DEFAULTS, "live_user_minutes": 1}
+        self.plugin._recent.configure(short)
+        self.assertIn("晚霞", await bridge.compose_context(query="重要核心记忆", session_context=ctx))
+        tick[0] += 31
+        self.assertNotIn("晚霞", await bridge.compose_context(query="重要核心记忆", session_context=ctx))
+        self.plugin._recent.configure(main.DEFAULTS)
+        await self.plugin.after_message_sent(Event(mid="new", text="蓝色陶瓷杯"))
+        tick[0] += 20
+        await self.plugin.on_private_message(Event(group="", cid="dm", text="聊别的吧"))
+        self.assertNotIn("蓝色陶瓷杯", await bridge.compose_context(query="重要核心记忆", session_context=ctx))
+        self.assertEqual(self.ctx.calls, 0)
 
     async def test_api_validation_and_lifecycle(self):
         await self.plugin.initialize()

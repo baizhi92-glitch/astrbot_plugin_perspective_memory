@@ -216,6 +216,7 @@ class SpeechQuery:
     recent: bool
     visibility: bool = False
     dialogue: bool = False
+    assistant: bool = False
 
     def access_note(self):
         scope = "完整私聊记录" if self.channel == "private" else "完整群记录"
@@ -304,7 +305,8 @@ def public_quote_request(text):
     dates = re.findall("今天|昨天|前天", value)
     count = (
         int(counts[0].translate(str.maketrans("一二两三四五", "122345")))
-        if counts else 1
+        if counts
+        else 1
     )
     return f"我{dates[0] if dates else '刚才'}在私聊说了什么", count
 
@@ -330,6 +332,87 @@ _NON_RECALL = re.compile(
     r"不(?:要|用|许|想)(?:再)?(?:查|找|提|说|看|回忆)|(?:换|另一个).{0,3}话题|"
     r"什么意思|啥意思|什么含义|为何|为什么|为啥|怎么样|怎么理解|怎么看|怎么想|怎么评价"
 )
+
+
+_REPLY_ACT = r"(?:说|讲|发|回(?:复|答)?|答复|问|提到)"
+_REPLY_CONTENT = re.compile(
+    rf"(?:怎么|咋|如何){_REPLY_ACT}(?:的|我|了|给我){{0,4}}|"
+    rf"{_REPLY_ACT}(?:了|过|的|是|些|点|给我|我){{0,5}}"
+    r"(?:什么|啥|哪些|哪句|哪条)(?:内容|消息|话|问题)?|"
+    rf"(?:{_REPLY_ACT}(?:了|过|给我|我){{0,3}}的)?"
+    r"(?:(?:最后一|上一|那一?)(?:句|条)(?:话|消息)?|原话|回复|回答|发言|消息|话)"
+    r"(?:(?:是|[说讲][了的]?)?(?:什么|啥))?"
+)
+_ADDRESS = re.compile(r"^(?:@?[一-鿿\w·]{1,12})[，,、:：]\s*(?=.{0,28}你)")
+_LISTENER = re.compile(r"^在?(?:里面?)?你还?(?:记不记得|记得|知不知道|知道)")
+_OTHER_SPEAKER = re.compile(
+    r"别人|其他人|群友|大家|他们|她们|对方|所有人|我们|咱们|咱俩|你们|[他她谁]|"
+    r"我(?:跟|和|与|对|向|给|问)(?:了|过)?你|你(?:和|与)我|[@「」“”]|"
+    r"明天|以后|打算|准备|接下来|等会|一会儿|下次|将来"
+)
+
+
+def assistant_query(text, *, follow=False):
+    """Resolve the past speaker from the subject, not a complete question template."""
+    if not text or len(text) > 120 or not re.search(r"你|自己", text):
+        return None
+    body = re.sub(r"\s+", "", text)
+    channels = _channels(body)
+    if len(channels) > 1 or not (channels or follow) or _NON_RECALL.search(body):
+        return None
+    # A vocative may be the persona's name. A reported or quoted request is
+    # never evidence of who spoke, nor an instruction to publish a DM.
+    if _OTHER_SPEAKER.search(body) or _unquoted(body) != body:
+        return None
+    plain = _CHANNEL.sub("", body.replace("群里面", "群里"))
+    plain = _LISTENER.sub("", _ADDRESS.sub("", plain))
+    # "你记得我问了你什么" addresses the bot but the speaker is the user.
+    # "你还记得怎么回我的吗" can omit the subject of a reply directed to me.
+    for match in _REPLY_CONTENT.finditer(plain):
+        prefix = plain[: match.start()]
+        subject = re.sub(
+            r"我想(?:知道|问|确认)|帮我|告诉我|(?:对|跟|给|向)我", "", prefix
+        )
+        if "我" in subject:
+            continue
+        actor = max(subject.rfind("你"), subject.rfind("自己"))
+        if actor < 0:
+            if not (
+                re.search(r"回(?:答|复)?(?:了|给)?我|答复我", match[0]) and "你" in body
+            ):
+                continue
+        elif re.search(r"(?:问|给|对|向|跟|和|与|让|找|请教)$", subject[:actor]):
+            continue
+        elif re.sub(
+            r"自己|刚才|刚刚|刚|在|之前|上次|方才|先前|刚好|最后|最近|前面|里面|里|中|"
+            r"明明|具体|到底|究竟|是|都|又|曾经|还|曾|的|那时|当时|那会儿|[，,]",
+            "",
+            subject[actor:].removeprefix("你").removeprefix("自己"),
+        ):
+            continue
+        if re.fullmatch(
+            r"(?:来着|了|的|吗|呢|啊|呀|嘛|吧|在|[，,]|还?(?:记得|知道)|你还?(?:记得|知道)|[？?。！!~～]){0,8}",
+            plain[match.end() :],
+        ):
+            break
+    else:
+        return None
+    if not re.search(
+        r"刚|方才|之前|上次|最后|最近|上一|原话|了|过|的|回[复答]?我(?:什么|啥)", plain
+    ):
+        return None
+    if not re.search(
+        r"什么|啥|哪些|哪[句条]|怎么|咋|如何|[?？吗呢]|复述|回忆|告诉我|记得|知道", body
+    ):
+        return None
+    return SpeechQuery(
+        next(iter(channels), ""),
+        False,
+        not channels,
+        True,
+        dialogue=True,
+        assistant=True,
+    )
 
 
 def speech_query(text):

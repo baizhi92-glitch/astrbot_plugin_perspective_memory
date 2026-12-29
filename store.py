@@ -9,6 +9,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
+from .core import DAY, decision, lifetime
 from .ledger import SCOPE, SCOPE_SQL, ConcurrentEdit, Ledger, fade_percent
 from .retrieval import _terms, query_terms
 
@@ -124,6 +125,20 @@ class MemoryStore(Ledger):
           created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_model_usage_time ON model_usage(created_at DESC);
+        CREATE TABLE IF NOT EXISTS core_changes(
+          seq INTEGER PRIMARY KEY, record_id TEXT NOT NULL,
+          selected INTEGER NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL,
+          evidence_ids TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_core_changes ON core_changes(record_id,seq DESC);
+        CREATE TRIGGER IF NOT EXISTS forget_core_changes AFTER DELETE ON memories
+        BEGIN
+          DELETE FROM core_changes WHERE record_id=old.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS forget_view_changes AFTER DELETE ON opinions
+        BEGIN
+          DELETE FROM core_changes WHERE record_id=old.id;
+        END;
         """)
 
         # Support databases from the early local preview without rewriting history.
@@ -139,6 +154,16 @@ class MemoryStore(Ledger):
             ("memories", "import_until", 0.0),
             ("memories", "last_accessed_at", 0.0),
             ("memories", "access_count", 0),
+            ("memories", "core_vote", 0),
+            ("memories", "core_note", ""),
+            ("memories", "core_turns", 0),
+            ("memories", "core_touched_at", 0.0),
+            ("memories", "core_retired_at", 0.0),
+            ("opinions", "core_vote", 0),
+            ("opinions", "core_note", ""),
+            ("opinions", "core_turns", 0),
+            ("opinions", "core_touched_at", 0.0),
+            ("opinions", "core_retired_at", 0.0),
         ):
             if column not in {
                 r[1] for r in self.db.execute(f"PRAGMA table_info({table})")
@@ -165,6 +190,17 @@ class MemoryStore(Ledger):
         # The previous scheduler consumed both layers at the same persona cursor.
         # Seed each conversation exactly once: later night runs must never advance it.
         with self.transaction():
+            if not self.get_setting("_core_layer_v1", False):
+                # Only a model selection is an endorsement. Old manual pins
+                # must not silently turn into model votes on switching to auto.
+                self.db.execute(
+                    """UPDATE opinions SET core_vote=1
+                    WHERE core_policy='auto' AND is_core=1 AND origin<>'manual'
+                    AND confidence>=0.8 AND evidence_mode<>'inferred'"""
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES('_core_layer_v1','true')"
+                )
             if not self.get_setting("_session_memory_v1", False):
                 fields = ",".join(SCOPE)
                 columns = ",".join(f"e.{key}" for key in SCOPE)
@@ -267,16 +303,18 @@ class MemoryStore(Ledger):
             return int(cur.lastrowid)
 
     def live_turns(self, since, until):
-        """Read a bounded tail of native dialogue, never imports or synthetic events."""
+        """Recover native dialogue and confirmed private companion deliveries only."""
         with self._lock:
             rows = self.db.execute(
                 """SELECT id, persona_id, platform, bot_id, user_id, audience_key,
-                          session_id, cid, scope, role, turn_key, created_at,
+                          session_id, cid, scope, role, turn_key, created_at, source,
                           substr(content,1,1200) AS content
                    FROM episodes
                    WHERE id >= COALESCE((SELECT id FROM episodes
                                          ORDER BY id DESC LIMIT 1 OFFSET 4095), 0)
-                     AND created_at > ? AND created_at <= ? AND source='astrbot'
+                     AND created_at > ? AND created_at <= ?
+                     AND (source='astrbot' OR (source='autonomous_companion'
+                          AND scope='private' AND role='assistant'))
                      AND turn_key<>'' AND cid<>'' AND scope IN ('private','group')
                      AND ((role='user' AND speaker_id=user_id)
                           OR (role='assistant' AND speaker_id=bot_id))
@@ -801,9 +839,10 @@ class MemoryStore(Ledger):
         status: str = "整理完成",
         *,
         memories: list[dict[str, Any]] | None = None,
+        core_reviews: list[dict[str, Any]] | None = None,
         expected_cursor: int | None = None,
         legacy: bool = False,
-    ) -> None:
+    ) -> int:
         now = time.time()
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
@@ -831,7 +870,7 @@ class MemoryStore(Ledger):
                             continue
                         self._apply_memory(persona_id, item, now)
                     self.db.commit()
-                    return
+                    return 0
                 if expected_cursor is not None:
                     row = self.db.execute(
                         "SELECT last_episode_id FROM checkpoints WHERE persona_id=?",
@@ -871,8 +910,8 @@ class MemoryStore(Ledger):
                             raise ConcurrentEdit("整理时观点被改动，等待重新整理")
                         old = self._opinion_row(old_row)
                         change = {**change, "origin": "model"}
-                        if old["core_policy"] != "auto":
-                            change["is_core"] = old["core_policy"] == "pinned"
+                        change["core_vote"] = int(bool(change.get("is_core")))
+                        change["core_note"] = str(change.get("reason", "")) if change["core_vote"] else ""
                         self._archive(old, change.get("reason", "夜间更新"), now)
                         if action == "retract":
                             old.update(change)
@@ -893,6 +932,10 @@ class MemoryStore(Ledger):
                             self._write_opinion(
                                 item, reason=str(change.get("reason") or "夜间更新")
                             )
+                reviewed = sum(self._review_core(persona_id, review, now)
+                               for review in core_reviews or ())
+                if reviewed:
+                    status += f"，核心调整 {reviewed}"
                 self.db.execute(
                     """INSERT INTO checkpoints(persona_id,last_episode_id,last_run_at,last_status)
                        VALUES(?,?,?,?) ON CONFLICT(persona_id) DO UPDATE SET
@@ -901,6 +944,7 @@ class MemoryStore(Ledger):
                     (persona_id, last_episode_id, now, status),
                 )
                 self.db.commit()
+                return reviewed
             except Exception:
                 self.db.rollback()
                 raise
@@ -939,15 +983,28 @@ class MemoryStore(Ledger):
         )
 
     def _write_opinion(self, item: dict[str, Any], reason: str) -> None:
+        previous = self.db.execute(
+            "SELECT is_core,core_policy FROM opinions WHERE id=?", (item["id"],)
+        ).fetchone()
+        if "core_vote" not in item:
+            item["core_vote"] = int(
+                bool(item.get("is_core")) and item.get("core_policy", "auto") == "auto"
+            )
+        if item["core_vote"] and "core_note" not in item:
+            item["core_note"] = reason
+        self._assign_core(item, previous, item.get("updated_at", time.time()))
         self.db.execute(
             """INSERT INTO opinions(id,persona_id,kind,subject,claim,evidence_mode,confidence,
-              is_core,status,evidence_ids,audience_keys,reason,created_at,updated_at,core_policy,origin,narrative)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              is_core,status,evidence_ids,audience_keys,reason,created_at,updated_at,core_policy,origin,narrative,
+              core_vote,core_note,core_turns,core_retired_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
               ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,subject=excluded.subject,
               claim=excluded.claim,evidence_mode=excluded.evidence_mode,confidence=excluded.confidence,
               is_core=excluded.is_core,status=excluded.status,evidence_ids=excluded.evidence_ids,
               audience_keys=excluded.audience_keys,reason=excluded.reason,updated_at=excluded.updated_at,
-              core_policy=excluded.core_policy,origin=excluded.origin,narrative=excluded.narrative""",
+              core_policy=excluded.core_policy,origin=excluded.origin,narrative=excluded.narrative,
+              core_vote=excluded.core_vote,core_note=excluded.core_note,core_turns=excluded.core_turns,
+              core_retired_at=excluded.core_retired_at""",
             (
                 item["id"],
                 item["persona_id"],
@@ -966,6 +1023,10 @@ class MemoryStore(Ledger):
                 item.get("core_policy", "auto"),
                 item.get("origin", "model"),
                 item.get("narrative", ""),
+                item["core_vote"],
+                item["core_note"],
+                item["core_turns"],
+                item["core_retired_at"],
             ),
         )
 
@@ -1144,12 +1205,22 @@ class MemoryStore(Ledger):
                 "recent": recent,
             }
 
-    def mark_accessed(self, memory_ids):
+    def mark_accessed(self, memory_ids, *, targeted=()):
         ids = list(dict.fromkeys(str(mid) for mid in memory_ids if mid))
         if not ids:
             return 0
         now = time.time()
         with self._lock:
+            # Passive injection is not renewed interest. Only explicit topical
+            # hits extend the lifetime of an automatic core.
+            if targeted:
+                for table in ("memories", "opinions"):
+                    self.db.execute(
+                        f"""UPDATE {table} SET core_touched_at=? WHERE is_core=1
+                        AND core_policy='auto' AND status='active'
+                        AND id IN (SELECT value FROM json_each(?))""",
+                        (now, _dump(targeted)),
+                    )
             changed = 0
             for start in range(0, len(ids), 400):
                 chunk = ids[start : start + 400]
@@ -1160,6 +1231,94 @@ class MemoryStore(Ledger):
                     (now, *chunk),
                 ).rowcount
             return changed
+
+    def maintain_cores(self, persona="", now=None):
+        """Recheck automatic selections locally, even without new dialogue."""
+        now = time.time() if now is None else now
+        changed = 0
+        with self.transaction():
+            for table in ("memories", "opinions"):
+                rows = self.db.execute(
+                    f"""SELECT * FROM {table} WHERE status='active' AND is_core=1
+                    AND core_policy='auto' AND (?='' OR persona_id=?)""",
+                    (persona, persona),
+                ).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    item["evidence_ids"] = json.loads(row["evidence_ids"])
+                    if not item["core_turns"] and not item.get("import_mode"):
+                        item["core_turns"] = self._turn_count(item)
+                        self.db.execute(
+                            f"UPDATE {table} SET core_turns=? WHERE id=?",
+                            (item["core_turns"], item["id"]),
+                        )
+                    selected, reason = decision(item, now)
+                    last = max(
+                        item["updated_at"],
+                        item.get("observed_at", 0),
+                        item["core_touched_at"],
+                    )
+                    if selected:
+                        if now - last < lifetime(item) * DAY:
+                            continue
+                        reason = f"已 {lifetime(item)} 天没有相关对话命中或新依据，退回普通层"
+                        item.update(core_vote=-1, core_note=reason)
+                    self._update_core(table, item, False, reason, now)
+                    changed += 1
+        return changed
+
+    def _review_core(self, persona_id, review, now):
+        item = self.memory(review["id"])
+        if (
+            not item
+            or item["persona_id"] != persona_id
+            or item["status"] != "active"
+            or item["updated_at"] != review["expected_at"]
+            or item["core_policy"] != "auto"
+        ):
+            return 0
+        vote = review["decision"]
+        original = item.copy()
+        item["core_vote"] = 1 if vote == "promote" else -1
+        item["core_note"] = review["reason"]
+        selected, _ = decision(item, now)
+        if selected == item["is_core"] or (vote == "promote" and not selected):
+            return 0
+        if vote == "supersede":
+            if not item.get("import_mode"):
+                return 0
+            self._archive_memory(original, review["reason"], now)
+            self.db.execute(
+                "UPDATE memories SET status='archived' WHERE id=?", (item["id"],)
+            )
+        self._update_core(
+            "memories", item, selected, review["reason"], now, review["evidence_ids"]
+        )
+        return 1
+
+    def _update_core(self, table, item, selected, reason, now, evidence_ids=()):
+        self.db.execute(
+            f"""UPDATE {table} SET is_core=?,core_vote=?,core_note=?,
+                core_retired_at=?,updated_at=? WHERE id=?""",
+            (
+                selected,
+                item["core_vote"],
+                item["core_note"],
+                0 if selected else now,
+                now,
+                item["id"],
+            ),
+        )
+        if table == "memories":
+            # The searchable text did not change. Do not buy a new embedding.
+            self.db.execute(
+                "UPDATE memory_vectors SET revision=? WHERE memory_id=? AND revision=?",
+                (now, item["id"], item["updated_at"]),
+            )
+        self.db.execute(
+            "INSERT INTO core_changes(record_id,selected,reason,created_at,evidence_ids) VALUES(?,?,?,?,?)",
+            (item["id"], selected, reason, now, _dump(evidence_ids)),
+        )
 
     def forget_faded_memories(self, forget_days):
         """Delete faded non-core memories and only source turns no record still needs."""
@@ -1180,6 +1339,10 @@ class MemoryStore(Ledger):
             with self.transaction():
                 for item in candidates:
                     mid = item["id"]
+                    evidence_ids.update(r[0] for r in self.db.execute(
+                        "SELECT j.value FROM core_changes c,json_each(c.evidence_ids) j WHERE record_id=?",
+                        (mid,),
+                    ))
                     self.db.execute(
                         "DELETE FROM memory_history WHERE memory_id=?", (mid,)
                     )
@@ -1223,8 +1386,9 @@ class MemoryStore(Ledger):
                             "OR EXISTS(SELECT 1 FROM memory_history h,json_each(h.snapshot,'$.evidence_ids') j WHERE j.value=?) "
                             "OR EXISTS(SELECT 1 FROM memories m,json_each(m.evidence_ids) j WHERE j.value=?) "
                             "OR EXISTS(SELECT 1 FROM opinions o,json_each(o.evidence_ids) j WHERE j.value=?) "
+                            "OR EXISTS(SELECT 1 FROM core_changes c,json_each(c.evidence_ids) j WHERE j.value=?) "
                             "OR EXISTS(SELECT 1 FROM versions v,json_each(v.snapshot,'$.evidence_ids') j WHERE j.value=?)",
-                            (tid, tid, tid, tid, tid),
+                            (tid, tid, tid, tid, tid, tid),
                         ).fetchone()[0]
                         referenced_turn = referenced_turn or bool(referenced)
                     if not referenced_turn:

@@ -1022,11 +1022,19 @@ async function detail(id, mode = "open") {
  <dl><dt>把握度</dt><dd>${pct(m.confidence)}</dd>${m.importance !== undefined ? `<dt>重要度</dt><dd>${pct(m.importance)}</dd>` : ""}
  ${!m.evidence_mode ? `<dt>最后命中</dt><dd>${m.last_accessed_at ? dt(m.last_accessed_at) : "未命中"} · 共 ${fmt(m.access_count || 0)} 次</dd>` : ""}
  <dt>核心策略</dt><dd>${policy[m.core_policy]}</dd>
+ <dt>当前判定</dt><dd>${esc(m.core_reason || "待复核")}</dd>
+ ${m.core_policy === "auto" && m.core_note && m.core_note !== m.core_reason ? `<dt>复盘理由</dt><dd>${esc(m.core_note)}</dd>` : ""}
+ ${m.core_turns ? `<dt>独立依据</dt><dd>${fmt(m.core_turns)} 轮对话</dd>` : ""}
+ ${m.is_core && m.core_policy === "auto" && m.core_days ? `<dt>保留窗口</dt><dd>${fmt(m.core_days)} 天 · ${m.core_touched_at ? "上次相关命中 " + dt(m.core_touched_at) : "尚未因相关话题命中"}<br>随对话自动带入不续期</dd>` : ""}
  <dt>最近修改</dt><dd>${dt(m.updated_at)} · ${m.origin === "manual" ? "手动" : m.import_mode ? "旧库导入" : m.evidence_mode ? "夜间整理" : "自动整理"}</dd>
  ${m.event_date ? `<dt>事件日期</dt><dd>${esc(m.event_date)}</dd>` : ""}
  ${m.expires_at ? `<dt>有效至</dt><dd>${esc(m.expires_at)}</dd>` : ""}
  <dt>变更原因</dt><dd>${esc(m.reason)}</dd></dl>
  ${fadePreview(m)}
+ ${d.core_changes?.length ? `<details class="core-log"><summary>核心变动 · ${fmt(d.core_changes.length)}</summary>${d.core_changes.map(change =>
+   `<section><small>${change.selected ? "进入或保留核心" : "退出或留在普通层"} · ${dt(change.created_at)}</small><p>${esc(change.reason)}</p>${
+      d.evidence.filter(e => change.evidence_ids.includes(e.id)).map(e => source(e)).join("")
+    }</section>`).join("")}</details>` : ""}
  <h3>${m.import_mode ? "导入来源" : "原话依据"} · ${m.evidence_ids.length}</h3>${d.evidence
    .filter((e) => m.evidence_ids.includes(e.id))
    .map((e) => (m.superseded?.includes(e.id) ? token("修订前来源 · 不支持当前说法", "warn") : "") + source(e))
@@ -1063,6 +1071,9 @@ $("drawer").addEventListener("cancel", (e) => {
 function fadePreview(m, preview = false) {
   if (m.evidence_mode) return "";
   const days = Math.max(30, state.settings.forget_days) * (0.5 + Number(m.importance));
+  const edited = preview && current && ["claim", "subject", "importance", "confidence"].some(k => m[k] !== current[k]);
+  const vote = edited ? 0 : m.core_vote || 0;
+  const rounds = preview && current && current.claim !== m.claim ? 0 : m.core_turns ?? 0;
   const protectedItem =
     m.core_policy === "pinned" ||
     (m.core_policy === "auto" &&
@@ -1070,17 +1081,17 @@ function fadePreview(m, preview = false) {
         ? m.kind !== "summary" &&
           m.state === "open" &&
           m.confidence >= 0.8 &&
-          (m.importance >= 0.87 || (m.importance >= 0.74 && m.evidence_ids?.length >= 3))
+          vote >= 0 && (m.importance >= 0.87 || (m.importance >= 0.74 && (rounds >= 3 || vote > 0)))
         : m.is_core));
   const title = preview ? "保存后淡忘预览" : "淡忘进度";
-  const past = m.expires_at && m.expires_at < localDay();
+  const past = (m.expires_at && m.expires_at < localDay()) || (m.import_until && m.import_until <= Date.now() / 1000);
   const note =
     m.status && m.status !== "active"
       ? "当前已停用，未参与自动淡忘。"
-      : protectedItem
-        ? "核心保护 · 不参与自动淡忘"
-        : past
-          ? "已过期 · 达到淡忘条件"
+      : past
+        ? "已过期 · 不作为当前记忆注入"
+        : protectedItem
+          ? m.core_policy === "pinned" ? "手动固定 · 不自动降级" : "自动核心 · 降级前不会淡忘"
           : "";
   if (note) return `<div class="fade"><small>${title}</small><span>${note}</span></div>`;
   const last = Math.max(m.last_accessed_at || 0, m.observed_at || 0, m.updated_at || 0);
@@ -1260,34 +1271,40 @@ function injectionTrace(entry) {
 }
 function injectionDashboard(rows) {
   const current = rows[0];
+  const fromCompanion = (entry) => entry?.origin === "autonomous_companion";
+  const companion = fromCompanion(current);
+  const sourceLabel = (entry) => fromCompanion(entry) ? "我只在乎你 · 主动读取" : "普通聊天";
+  const textLabel = (entry) => fromCompanion(entry) ? "返回给「我只在乎你」的完整内容" : "实际追加给模型的完整内容";
   const pctUsed = current ? Math.max(0, Math.min(100, Math.round((current.chars / Math.max(1, current.budget)) * 100))) : 0;
   const pathText = (entry) => Object.values(entry.paths || {}).filter(Boolean).join(" · ") || (entry.injected ? "本地混合检索" : "没有命中可注入内容");
-  const exactText = (entry) => entry.injected_text || entry.context || "本轮没有追加记忆内容。";
+  const exactText = (entry) => entry.injected_text || entry.context || (fromCompanion(entry) ? "本次没有返回记忆内容。" : "本轮没有追加记忆内容。");
   const history = rows.length > 1
     ? rows.slice(1).map((entry) => '<details class="inject-entry"><summary><b>' +
-      esc(entry.persona_name || entry.persona_id) + '</b><span>' + dt(entry.created_at) + '</span><em>' +
-      (entry.injected ? fmt(entry.chars) + ' 字符 · ' + (entry.results || []).length + ' 条实际注入' : '未命中 · 未注入') +
+      esc(sourceLabel(entry)) + ' · ' + esc(entry.persona_name || entry.persona_id) + '</b><span>' + dt(entry.created_at) + '</span><em>' +
+      (entry.injected ? fmt(entry.appended_chars) + ' 字符 · ' + (entry.results || []).length + (fromCompanion(entry) ? ' 条返回' : ' 条实际注入') : '未命中') +
       '</em></summary><div class="inject-query"><small>' + esc(entry.channel) + ' · ' +
       esc(entry.session_label) + '</small><p>' + esc(entry.query) + '</p></div>' + injectionTrace(entry) +
       '<div class="inject-columns"><section><h4>本轮结果</h4><div class="inject-sources">' +
-      (injectionCards(entry) || '<p class="feedback">没有命中内容。</p>') + '</div></section><section class="inject-exact"><h4>当时追加给模型的完整内容</h4><pre>' + esc(exactText(entry)) +
+      (injectionCards(entry) || '<p class="feedback">没有命中内容。</p>') + '</div></section><section class="inject-exact"><h4>' + textLabel(entry) + '</h4><pre>' + esc(exactText(entry)) +
       '</pre></section></div></details>').join("")
     : '<p class="feedback">暂无记录。</p>';
   const currentPanel = current
     ? '<article class="inject-current' + (current.injected ? " is-injected" : " is-empty") + '"><div class="inject-current-head"><div><span class="inject-state">' + icon(current.injected ? "radio" : "circle-minus", 13) +
-      (current.injected ? '最近一次实际注入' : '最近一次检索 · 未注入') + '</span><h3>' + esc(current.persona_name || current.persona_id) + '<small> · ' +
+      (companion ? sourceLabel(current) : current.injected ? '最近一次实际注入' : '最近一次检索 · 未注入') + '</span><h3>' + esc(current.persona_name || current.persona_id) + '<small> · ' +
       esc(current.channel || (current.scope === "group" ? "群聊" : "私聊")) + '</small></h3><p>' + dt(current.created_at) + ' · ' + esc(current.session_label || "当前会话") + ' · ' + esc(pathText(current)) +
       '</p></div><div class="inject-budget"><b>' + fmt(current.chars) + ' <small>/ ' + fmt(current.budget) +
       ' 字符</small></b><i><em style="width:' + pctUsed + '%"></em></i><span>' + pctUsed + '% 预算使用</span></div></div>' +
-      '<div class="inject-query"><small>触发这次注入的提问</small><p>' + esc(current.query) + '</p></div>' +
+      (companion ? '' : '<div class="inject-query"><small>触发这次注入的提问</small><p>' + esc(current.query) + '</p></div>') +
       injectionTrace(current) +
-      '<div class="inject-columns"><section><h4>' + (current.injected ? '实际注入的条目 <span>' + (current.results || []).length + '</span>' : '本轮没有命中记忆') + '</h4><div class="inject-sources">' +
-      (injectionCards(current) || '<p class="feedback">没有记忆进入本轮上下文。可查看「检索诊断」了解原因。</p>') + '</div></section><section class="inject-exact"><h4>' + (current.injected ? '实际追加给模型的完整内容' : '本轮追加内容') + '</h4><pre>' +
-      esc(exactText(current)) + '</pre><small>记忆正文占预算 ' + fmt(current.chars) + ' 字符；包含系统提示包装后共追加 ' + fmt(current.appended_chars || 0) + ' 字符。</small></section></div></article>'
+      '<div class="inject-columns"><section><h4>' + (current.injected ? (companion ? '返回条目' : '实际注入的条目') + ' <span>' + (current.results || []).length + '</span>' : '本轮没有命中记忆') + '</h4><div class="inject-sources">' +
+      (injectionCards(current) || '<p class="feedback">没有命中内容。可查看「检索诊断」了解原因。</p>') + '</div></section><section class="inject-exact"><h4>' + textLabel(current) + '</h4><pre>' +
+      esc(exactText(current)) + '</pre><small>' + (companion
+        ? '共返回 ' + fmt(current.appended_chars) + ' 字符。即时片段计入总预算，不含陪伴插件自己的提示词。'
+        : '记忆正文占预算 ' + fmt(current.chars) + ' 字符；包含系统提示包装后共追加 ' + fmt(current.appended_chars || 0) + ' 字符。') + '</small></section></div></article>'
     : '<div class="inject-empty">' + empty("本次插件运行期间还没有真实记忆命中", "scan-eye") +
-      '<p>当记忆实际进入一次回复的系统提示词后，这里会展示完整内容、命中原因和预算占用。检索诊断不会被记成注入。</p></div>';
+      '<p>普通聊天和「我只在乎你」主动读取后，这里会显示内容、来源与预算。预览和检索诊断不会留下记录。</p></div>';
   $("list").innerHTML = '<section class="injection-board"><header class="inject-heading"><div><small>LIVE CONTEXT · ' + rows.length +
-    ' 次检索</small><h2>记忆注入面板</h2><p>按来源核对插件交给模型的内容。允许公开只对当次回答有效，不代表模型已复述。</p></div>' +
+    ' 次检索</small><h2>记忆注入面板</h2><p>普通聊天显示追加给模型的内容，主动读取显示返回给「我只在乎你」的内容。两者都不代表消息已发出。</p></div>' +
     btn("refresh", "refresh-cw", "刷新记录", "", true) + '</header>' + currentPanel +
     '<details class="inject-history"><summary>' + icon("history", 16) + '最近检索记录 <span>' + rows.length + ' / 100</span></summary>' + history +
     '</details><p class="inject-retention">为避免额外长期保存私人对话，这些记录只保存在当前插件运行内，最多 100 次；插件重载后清空。</p></section>';
@@ -1346,7 +1363,7 @@ function settingsForm() {
  <h3 class="wide">${icon("moon")}夜间整理印象 · ${pending("pending")} 条原话待处理</h3>${toggle("night", "自动夜间整理")}${toggle("impressions", "整理观点与印象")}
 ${numeric("hour", "每日整点（本地时间）", 0, 23)}<p class="feedback">每个人格分批处理积压内容；观点和印象由普通记忆与原话共同支撑。可在「观点与印象」页手动补跑。</p>
 <h3 class="wide">${icon("clock-3")}普通记忆淡忘</h3>${numeric("forget_days", "基准淡忘周期（天）", 30, 3650)}
-<p class="feedback wide">记忆每次被检索或补充都会延缓淡忘；重要度越高保留越久。核心和手动固定记忆不自动删除。普通记忆淡忘后会删除其历史版本；仅当原话不再被任何存留记忆或印象引用时，原话和同轮回复才一起删除。</p>
+<p class="feedback wide">自动核心连续 180–360 天没有更新或相关话题命中时，会退回普通层；闲聊时顺带注入不续期。手动固定不会自动降级。普通记忆淡忘后会删除其历史版本；原话不再被记忆、印象或复盘引用时才随同轮回复一起删除。</p>
  </section><section class="wide" data-settings="live"><h3 class="wide">${icon("radio")}即时上下文 · 群聊与私聊接续</h3>
 <p class="feedback wide">优先使用本会话。若同时开启原文共享和同一用户跨群聊与私聊共享，可自动补充本人最近的群聊、私聊各一轮，跳过已在上下文中的内容。私聊只辅助理解，不在群里复述；不带入他人的私聊。不额外请求模型。</p>
 ${toggle("live_context", "启用即时跨会话上下文")}${toggle("live_observe", "临时观察未 @ Bot 的群聊内容（仅短期缓存）")}
@@ -1355,11 +1372,12 @@ ${numeric("live_user_minutes", "本人私聊与已参与群聊保留（分钟）
 ${numeric("live_bot_minutes", "其他群聊中 Bot 已参与的上下文保留（分钟）", 1, 720)}
 ${numeric("live_observe_minutes", "未 @ 群聊旁观内容保留（分钟）", 1, 60)}
 <p class="feedback wide">按发言时间接续对话，连发、插话和未回复的消息都算。每会话最多缓存 96 条消息（双方合计），共 128 个会话。每次带入多少取决于消息长度和 Token 上限。</p>
+<p class="feedback wide">「我只在乎你」联动：同时开启即时上下文、对话原文共享和同一用户共享后，主动私聊可接上本人最近参与的群聊，最长 30 分钟。已发出的主动消息也可接续。到「查阅 → 实际注入」核对返回内容。</p>
 <p class="feedback wide">默认保留：本人 30 分钟、Bot 已参与的其他对话 15 分钟、未 @ 旁观消息 10 分钟。完整停用会清空缓存。开启上述两项共享时，重载可从已保存原话恢复最近半小时内仍有效的对话，不重计时间，不恢复旁观消息。</p>
  </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}长期记忆跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。开启同一用户共享后，私聊可取本人参与的群聊和私聊记忆；群聊可取本群记忆和当前发言者自己的私聊记忆。重载恢复与双向自动补充还需要同时开启对话原文共享和即时上下文。</p>
  ${toggle("share_self", "她自己的观点")}${toggle("share_other", "同账号与受众的记忆、印象")}${toggle("share_raw", "同账号与受众的对话原文")}${toggle("share_same_user", "同一用户跨群聊与私聊共享记忆")}
  </section><section class="wide" data-settings="recall"><h3 class="wide">${icon("sliders-horizontal")}检索与上下文</h3><p class="wide feedback">控制每次回复可引用的记忆条数，以及注入上下文的字符预算。</p>
- ${numeric("core_limit", "核心记忆条数上限", 1, 30)}${numeric("recall_limit", "普通召回条数上限", 1, 20)}
+ ${numeric("core_limit", "每次核心注入上限", 1, 30)}${numeric("recall_limit", "普通召回条数上限", 1, 20)}
  ${numeric("context_chars", "注入字符上限", 600, 12000)}
  <h3 class="wide">${icon("database")}可选检索服务</h3><p class="wide feedback">启用后，所选服务将接收查询或部分记忆内容，可能产生费用。</p>${provider("embedding", "向量模型")}${provider("rerank", "重排模型")}
  </section><div class="actions wide"><button class="primary">${icon("save")}保存设置</button>${btn("refresh", "undo-2", "撤销更改", "", true)}
@@ -1704,7 +1722,7 @@ async function action(key, v) {
               (key === "legacy"
                 ? "旧记录。"
                 : key === "impressions-run"
-                  ? "积压原话与普通记忆，分批整理出有证据的印象；不更改普通记忆。"
+                  ? "积压原话与记忆，整理印象并复盘自动核心。被本人新原话推翻的导入核心会归档，可恢复。"
                   : "已完成的问答，每个待处理会话一批，不生成观点或印象。") +
               "可能产生费用。" +
               (filter.ref ? " 此操作按人格处理全部待整理会话，不限当前筛选。" : "")

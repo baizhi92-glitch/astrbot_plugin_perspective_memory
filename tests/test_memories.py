@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import time
 import unittest
 from datetime import date
 from types import SimpleNamespace
@@ -164,6 +165,114 @@ class MemoryFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.ask("现在住址"))
         self.assertEqual(self.store.episode_count(), 4)
 
+    async def test_repeated_support_can_promote_and_demote_without_erasing_evidence(
+        self,
+    ):
+        await self.tell("我住在成都", importance=0.65)
+        initial = self.records()[0]
+        self.assertFalse(initial["is_core"])
+        for index, (importance, confidence, selected) in enumerate(
+            [(0.96, 0.97, True), (0.74, 0.9, True), (0.92, 0.55, False)], 2
+        ):
+            await self.tell(
+                "我住在成都",
+                action="revise",
+                id=initial["id"],
+                importance=importance,
+                confidence=confidence,
+            )
+            row = self.records()[0]
+            self.assertEqual(row["is_core"], selected)
+            self.assertEqual(row["importance"], importance)
+            self.assertEqual(row["core_turns"], index)
+        self.assertEqual(row["evidence_ids"], [1, 3, 5, 7])
+        self.assertEqual(self.store.memory_history(row["id"]), [])
+        self.assertEqual(
+            [x["selected"] for x in self.store.core_history(row["id"])], [0, 1]
+        )
+
+    async def test_only_topical_hits_renew_cores_and_demotion_preserves_versions(self):
+        await self.tell("我住在成都")
+        mid = self.records()[0]["id"]
+        await self.tell("我现在搬去南京了", id=mid, action="revise")
+        await self.ask("你好")
+        self.assertEqual(self.store.memory(mid)["core_touched_at"], 0)
+        start = time.time()
+        with patch("time.time", return_value=start + 150 * 86400):
+            await self.ask("南京")
+        self.assertEqual(self.store.maintain_cores(now=start + 190 * 86400), 0)
+        self.assertEqual(self.store.maintain_cores(now=start + 350 * 86400), 1)
+        self.assertEqual(self.store.maintain_cores(now=start + 351 * 86400), 0)
+        self.assertNotIn("南京", await self.ask("你好"))
+        self.assertIn("南京", await self.ask("南京"))
+        self.assertEqual(len(self.store.memory_history(mid)), 1)
+        self.assertEqual(self.store.episode_count(), 4)
+        self.assertEqual(self.store.forget_faded_memories(30)["memories"], 0)
+
+    async def test_single_value_current_fact_uses_only_visible_branches(self):
+        self.store.set_settings({"share_same_user": True, "share_raw": True})
+        await self.tell("我住在成都")
+        dm = Event(group="", text="我现在搬去南京了", mid="new", cid="c2")
+        await self.plugin.after_message_sent(dm)
+        self.assertTrue((await self.plugin.run_memories())["ok"])
+        for event, query, old, new in [
+            (dm, "你好", False, True),
+            (self.event, "你好", False, True),
+            (Event(user="bob"), "你好", True, False),
+            (dm, "只查群聊里的现居地", True, False),
+            (dm, "我以前住哪", True, True),
+        ]:
+            answer = await self.plugin.compose_context(
+                query=query, session_context=event.session()
+            )
+            self.assertEqual(("成都" in answer, "南京" in answer), (old, new), answer)
+        self.store.set_settings({"share_same_user": False})
+        self.assertIn("成都", await self.ask("你好"))
+        self.assertNotIn("南京", await self.ask("你好"))
+
+    async def test_night_vote_needs_same_account_quote_and_uses_existing_call(self):
+        self.store.set_settings({"impressions": True, "share_same_user": True})
+        await self.tell(
+            "我喜欢看星星", subject="星空", kind="preference", slot="", importance=0.75
+        )
+        row = self.records()[0]
+        await self.plugin.after_message_sent(
+            Event(mid="other", user="bob", text="我喜欢看星星")
+        )
+
+        def reply(prompt):
+            data = json.loads(prompt)
+            user = next(e for e in reversed(data["episodes"]) if e["role"] == "user")
+            vote = {
+                "id": row["id"],
+                "decision": "promote",
+                "evidence_ids": [user["id"]],
+                "quote": user["content"],
+                "reason": "我在意他一直喜欢的事",
+            }
+            return json.dumps(
+                {
+                    "updates": [],
+                    "core_reviews": [
+                        {**vote, "evidence_ids": [1], "quote": "没有说过的话"},
+                        vote,
+                    ],
+                }
+            )
+
+        self.ctx.reply_factory = reply
+        self.assertTrue((await self.plugin.run_nightly())["ok"])
+        self.assertFalse(self.store.memory(row["id"])["is_core"])
+        await self.plugin.after_message_sent(Event(mid="again", text="我喜欢看星星"))
+        self.assertTrue((await self.plugin.run_nightly())["ok"])
+        self.assertTrue(self.store.memory(row["id"])["is_core"])
+        self.assertIn("星星", await self.ask("你好"))
+        change = self.store.core_history(row["id"])[0]
+        self.assertEqual(change["evidence_ids"], [5])
+        self.assertIn("我在意", change["reason"])
+        self.assertTrue((await self.plugin.run_nightly())["ok"])
+        self.assertEqual(self.ctx.calls, 3)
+
     async def test_privacy_and_unsupported_assertion(self):
         for content in ("假如我住在成都", "他说他住在成都", "我住在成都吗？"):
             await self.tell(content)
@@ -184,6 +293,8 @@ class MemoryFlow(unittest.IsolatedAsyncioTestCase):
 
     async def test_expiry_and_casual_context(self):
         await self.tell("我住在成都", expires_at="2020-01-03")
+        self.assertEqual(self.store.listing(filters="core")[1], 0)
+        self.assertEqual(self.store.counts()["memory_core"], 0)
         self.assertNotIn("成都", await self.ask("住在成都吗"))
         self.assertIn("成都", await self.ask("以前住在成都吗"))
         await self.tell(

@@ -1568,6 +1568,19 @@ details small {
 #drawer summary {
   font-size: 13px;
 }
+#drawer .core-log > section {
+  padding: 2px 0 2px 12px;
+  margin: 12px 0 0 4px;
+  border-left: 1px solid var(--trim);
+  overflow-wrap: anywhere;
+}
+#drawer .core-log > section > small {
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+#drawer .core-log > section > p {
+  margin: 4px 0;
+}
 #drawer fieldset {
   display: flex;
   border: 0;
