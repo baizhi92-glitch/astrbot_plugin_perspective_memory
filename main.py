@@ -35,7 +35,7 @@ from .graph import graph_page, link_companion_graph
 from .ledger import KINDS, expired, fade_percent
 from .living_files import TTL, LivingFiles, local_snapshot
 from .recall import gather, pack, rank
-from .recent import LIVE_DEFAULTS, LiveBlock, RecentContext, estimate_tokens
+from .recent import LIVE_DEFAULTS, LiveBlock, RecentContext, Room, estimate_tokens
 from .reflection import (
     PROMPT,
     VOICE,
@@ -122,12 +122,19 @@ class PerspectiveBridge:
 
     api_version = 1
     capabilities = frozenset(
-        {"read_only_recall", "model_free_recall", "configured_limits", "recent_context"}
+        {
+            "read_only_recall",
+            "model_free_recall",
+            "configured_limits",
+            "recent_context",
+            "rolling_context",
+        }
     )
 
     def __init__(self, owner: PerspectiveMemoryPlugin, cid: str = ""):
         self._owner = owner
         self.cid = cid
+        self._pending = None
 
     def for_conversation(self, cid):
         """Return a conversation-bound facade without exposing the memory store."""
@@ -152,6 +159,29 @@ class PerspectiveBridge:
             "cid": self.cid or (metadata or {}).get("cid", ""),
             "user_id": (metadata or {}).get("user_id") or _.get("user_id", ""),
         }
+        ctx = {
+            **metadata,
+            "session_id": session_id,
+            "scope": scope,
+            "platform": session_id.split(":", 1)[0],
+        }
+        # A read alone cannot change what the next conversation is about.
+        # Link only real deliveries from this very same bound turn.
+        parent_reply = 0
+        if (
+            self._pending
+            and role == "assistant"
+            and metadata.get("thread_current", True) is True
+            and self._owner._shared_live_enabled()
+        ):
+            room, turn, reply, until = self._pending
+            if (
+                room == Room.resolve(ctx)
+                and metadata.get("turn_key")
+                and turn == "companion:" + str(metadata["turn_key"])
+                and self._owner._recent.clock() < until
+            ):
+                parent_reply = reply
         saved = await self._owner.record(
             role=role,
             content=content,
@@ -161,20 +191,17 @@ class PerspectiveBridge:
             message_id=message_id,
             metadata=metadata,
             source="autonomous_companion",
+            parent_reply=parent_reply,
         )
         if saved and not self._owner._terminated and self._owner._shared_live_enabled():
             self._owner._recent.remember(
-                {
-                    **metadata,
-                    "session_id": session_id,
-                    "scope": scope,
-                    "platform": session_id.split(":", 1)[0],
-                },
+                ctx,
                 f"companion:{saved}",
                 text=content if role == "user" else "",
                 reply=content if role == "assistant" else "",
                 user_eid=saved if role == "user" else None,
                 reply_eid=saved if role == "assistant" else None,
+                parent_reply=parent_reply,
             )
         return saved
 
@@ -207,17 +234,35 @@ class PerspectiveBridge:
         if max_chars < 100:
             return ""
         proactive = bool(session_context.get("recent_proactive"))
+        if proactive and touch:
+            self._pending = None
         identity = ("session_id", "cid", "platform", "persona_id", "bot_id", "user_id")
         if proactive and (
             session_context.get("scope") != "private"
             or not all(session_context.get(k) for k in identity)
         ):
             return ""
+        mid = str(session_context.get("recent_mid") or "")
+        history = session_context.get("recent_history", ())
+        # Bound the total, reserving space only when something is missing
+        # from the caller's private history. Do not run retrieval twice.
+        reserve = 0
+        if proactive and self._owner._shared_live_enabled():
+            preview = self._owner._recent.select(
+                session_context,
+                query,
+                mid=mid,
+                history=history,
+                proactive=True,
+                max_chars=min(5000, max_chars // 2),
+                touch=False,
+            )
+            reserve = len(preview.text)
         detail = await self._owner.search(
             query,
             session_context,
             max(0, min(top_k, 30)),
-            max_chars,
+            max_chars - reserve,
             touch=touch,
             use_models=use_models,
         )
@@ -230,19 +275,27 @@ class PerspectiveBridge:
             live = self._owner._recent.select(
                 session_context,
                 query,
-                mid=str(session_context.get("recent_mid") or ""),
-                history=session_context.get("recent_history", ()),
+                mid=mid,
+                history=history,
                 known=context,
                 saved_words=detail.pop("_recent_words", ()),
                 proactive=proactive,
                 max_chars=min(5000, max_chars - len(context)),
                 touch=touch,
             )
-        if live.text and (live.source or speech_query(query)):
+        if not proactive and live.text and (live.source or speech_query(query)):
             context = ""
             detail.update(context="", results=[], chars=0, paths={})
         result = context + live.text
         if proactive and touch:
+            detail["budget"] = max_chars
+            if live.parent_reply and self.cid and mid:
+                self._pending = (
+                    Room.resolve(session_context),
+                    mid,
+                    live.parent_reply,
+                    live.expires,
+                )
             # A bridge read proves delivery to the caller, not an LLM call or a send.
             # Do not retain the companion's internal plans or trigger text.
             if live.text:
@@ -250,14 +303,18 @@ class PerspectiveBridge:
                     f"主动陪伴 · 即时上下文 {len(live.rows)} 条 · 约 {estimate_tokens(live.text)} Token"
                 )
             self._owner._log_injection(
-                session_context, "主动陪伴 · 当前话题与计划", detail, live, result,
+                session_context,
+                "主动陪伴 · 当前话题与计划",
+                detail,
+                live,
+                result,
                 "仅返回给「我只在乎你」的本人私聊；不代表已发送",
                 origin="autonomous_companion",
             )
         return result
 
 
-@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.11.3")
+@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.12.0")
 class PerspectiveMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
@@ -271,6 +328,17 @@ class PerspectiveMemoryPlugin(Star):
             self.store.set_settings({"_privacy_salt": self._privacy_salt})
         for key, value in DEFAULTS.items():
             if self.store.get_setting(key, None) is None:
+                # Respect deliberately shortened limits when upgrading existing installs.
+                if (
+                    key == "live_thread_minutes"
+                    and self._setting("live_user_minutes") < 30
+                ):
+                    value = 0
+                if (
+                    key == "live_proactive_tokens"
+                    and self._setting("live_tokens") < 800
+                ):
+                    value = self._setting("live_tokens")
                 self.store.set_settings({key: self.config.get(key, value)})
         self.perspective_memory = PerspectiveBridge(self)
         self._batch_lock = asyncio.Lock()
@@ -448,7 +516,7 @@ class PerspectiveMemoryPlugin(Star):
             try:
                 now = time.time()
                 since = max(
-                    now - self._recent.window,
+                    now - self._recent.retention,
                     self.store.get_setting("_live_since", 0),
                 )
                 rows = await asyncio.to_thread(self.store.live_turns, since, now)
@@ -541,6 +609,32 @@ class PerspectiveMemoryPlugin(Star):
             and self._setting("share_raw")
         )
 
+    async def _refresh_live_sources(self):
+        """Drop withdrawn pairs at edit time instead of searching on every turn."""
+        turns = [
+            t
+            for room in self._recent.rooms.values()
+            for t in room.values()
+            if t.user_eid or t.reply_eids
+        ]
+        ids = {eid for t in turns for eid in (t.user_eid, *t.reply_eids) if eid}
+        if not ids:
+            return
+        blocked = await asyncio.to_thread(self.store.excluded_evidence, ids)
+        if not blocked:
+            return
+        for t in turns:
+            if not blocked.intersection((t.user_eid, *t.reply_eids)):
+                continue
+            room = self._recent.rooms.get(t.room.key)
+            if room and room.get((t.uid, t.mid)) is t:
+                del room[t.uid, t.mid]
+                if not room:
+                    del self._recent.rooms[t.room.key]
+        self._injection_log[:] = [
+            r for r in self._injection_log if not r.get("live_until")
+        ]
+
     async def record(
         self,
         *,
@@ -553,6 +647,7 @@ class PerspectiveMemoryPlugin(Star):
         metadata: dict[str, Any] | None = None,
         source: str = "astrbot",
         event: AstrMessageEvent | None = None,
+        parent_reply: int = 0,
     ) -> int | None:
         text = str(content or "")
         if not text.strip() or role not in {"user", "assistant"}:
@@ -644,6 +739,7 @@ class PerspectiveMemoryPlugin(Star):
             "content": text,
             "created_at": now,
             "source": source,
+            "parent_reply": parent_reply if source == "autonomous_companion" else 0,
         }
         return await asyncio.to_thread(self.store.record_episode, item)
 
@@ -993,13 +1089,18 @@ class PerspectiveMemoryPlugin(Star):
                 "context": context,
                 "live_until": live.expires,
                 "live_tokens": estimate_tokens(live.text),
-                "live_limit": self._recent.tokens,
+                "live_limit": (
+                    self._recent.proactive_tokens
+                    if origin == "autonomous_companion"
+                    else self._recent.tokens
+                ),
                 "injected_text": injected_text,
                 "results": [*detail.get("results", []), *live.rows],
                 "disclosure": disclosure,
                 "reminder_text": reminder,
                 "chars": (
-                    len(context) if origin == "autonomous_companion"
+                    len(context)
+                    if origin == "autonomous_companion"
                     else detail.get("chars", len(context))
                 ),
                 "appended_chars": len(injected_text),
@@ -1583,6 +1684,7 @@ class PerspectiveMemoryPlugin(Star):
             legacy=legacy,
         )
         if legacy and clean_memories:
+            await self._refresh_live_sources()
             await providers.index(
                 self.store,
                 self.context,
@@ -1636,6 +1738,8 @@ class PerspectiveMemoryPlugin(Star):
                 cursor,
                 f"完成 · 原话 {len(batch)}，记忆 {len(clean)}，证据不足跳过 {skipped}",
             )
+            if any(item.get("action") in ("revise", "retract") for item in clean):
+                await self._refresh_live_sources()
             await providers.index(
                 self.store,
                 self.context,
@@ -1952,6 +2056,8 @@ class PerspectiveMemoryPlugin(Star):
             ("recall_limit", 1, 20),
             ("context_chars", 600, 12000),
             ("live_tokens", 100, 800),
+            ("live_proactive_tokens", 100, 1500),
+            ("live_thread_minutes", 0, 720),
             ("live_user_minutes", 1, 1440),
             ("live_bot_minutes", 1, 720),
             ("live_observe_minutes", 1, 60),
@@ -1973,7 +2079,11 @@ class PerspectiveMemoryPlugin(Star):
         # Never import observations made while cross-window sharing was off.
         if "_live_since" in values:
             self._recent.clear()
+            self._injection_log[:] = [
+                r for r in self._injection_log if not r.get("live_until")
+            ]
         self._recent.configure({k: values[k] for k in LIVE_DEFAULTS})
+        self._prune_live()
         self._reschedule.set()
         return {"ok": True}
 
@@ -2368,6 +2478,7 @@ class PerspectiveMemoryPlugin(Star):
             await asyncio.to_thread(
                 self.store.change_memory, mid, data["updated_at"], data, restore_id
             )
+            await self._refresh_live_sources()
             return {"ok": True, "id": mid}
         except (ReflectionError, ConcurrentEdit) as exc:
             return {"ok": False, "message": str(exc)}

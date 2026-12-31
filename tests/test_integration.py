@@ -495,6 +495,11 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
         )
         tick[0] += 11
         self.plugin._recent.prune()
+        self.assertIn(
+            "仅本人可见", self.plugin._recent.select(self.e.session(), "继续").text
+        )
+        tick[0] += 12 * 3600 - 1801
+        self.plugin._recent.prune()
         self.assertFalse(self.plugin._recent.rooms)
         await self.plugin.after_message_sent(Event(mid="fresh", text="开关前的对话"))
         self.assertTrue(
@@ -1580,6 +1585,9 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("青瓷杯", await bridge.compose_context(**options, touch=False))
             self.store.set_settings({key: True})
         clock[0] += 601
+        self.assertEqual(len((await self.call("injections"))["items"]), 1)
+        self.assertIn("青瓷杯", await bridge.compose_context(**options, touch=False))
+        clock[0] += 12 * 3600 - 1801
         self.assertFalse((await self.call("injections"))["items"])
         self.assertNotIn("青瓷杯", await bridge.compose_context(**options, touch=False))
         self.assertEqual(self.ctx.calls, 0)
@@ -1628,7 +1636,8 @@ class FullFlow(unittest.IsolatedAsyncioTestCase):
         ctx = dm.session(recent_proactive=True, recent_mid="companion:abc")
         await self.plugin.after_message_sent(self.e)
         tick[0] += 30
-        short = {**main.DEFAULTS, "live_user_minutes": 1}
+        # An opted-out user keeps the shorter direct window after an upgrade.
+        short = {**main.DEFAULTS, "live_user_minutes": 1, "live_thread_minutes": 0}
         self.plugin._recent.configure(short)
         self.assertIn("晚霞", await bridge.compose_context(query="重要核心记忆", session_context=ctx))
         tick[0] += 31

@@ -1367,13 +1367,15 @@ ${numeric("hour", "每日整点（本地时间）", 0, 23)}<p class="feedback">�
  </section><section class="wide" data-settings="live"><h3 class="wide">${icon("radio")}即时上下文 · 群聊与私聊接续</h3>
 <p class="feedback wide">优先使用本会话。若同时开启原文共享和同一用户跨群聊与私聊共享，可自动补充本人最近的群聊、私聊各一轮，跳过已在上下文中的内容。私聊只辅助理解，不在群里复述；不带入他人的私聊。不额外请求模型。</p>
 ${toggle("live_context", "启用即时跨会话上下文")}${toggle("live_observe", "临时观察未 @ Bot 的群聊内容（仅短期缓存）")}
-${numeric("live_tokens", "跨会话额外上下文上限（Token 估算）", 100, 800)}
-${numeric("live_user_minutes", "本人私聊与已参与群聊保留（分钟）", 1, 1440)}
+${numeric("live_thread_minutes", "群私话题接续（分钟，0 仅用近期窗口）", 0, 720)}
+${numeric("live_proactive_tokens", "主动轮短期上下文上限（估算 Token）", 100, 1500)}
+${numeric("live_tokens", "普通聊天短期上下文上限（估算 Token）", 100, 800)}
+${numeric("live_user_minutes", "近期原话窗口（分钟，跨会话引用最多 30）", 1, 1440)}
 ${numeric("live_bot_minutes", "其他群聊中 Bot 已参与的上下文保留（分钟）", 1, 720)}
 ${numeric("live_observe_minutes", "未 @ 群聊旁观内容保留（分钟）", 1, 60)}
 <p class="feedback wide">按发言时间接续对话，连发、插话和未回复的消息都算。每会话最多缓存 96 条消息（双方合计），共 128 个会话。每次带入多少取决于消息长度和 Token 上限。</p>
-<p class="feedback wide">「我只在乎你」联动：同时开启即时上下文、对话原文共享和同一用户共享后，主动私聊可接上本人最近参与的群聊，最长 30 分钟。已发出的主动消息也可接续。到「查阅 → 实际注入」核对返回内容。</p>
-<p class="feedback wide">默认保留：本人 30 分钟、Bot 已参与的其他对话 15 分钟、未 @ 旁观消息 10 分钟。完整停用会清空缓存。开启上述两项共享时，重载可从已保存原话恢复最近半小时内仍有效的对话，不重计时间，不恢复旁观消息。</p>
+<p class="feedback wide">「我只在乎你」与普通聊天共用同一条话题线。默认回看 12 小时，读取、沉默和发言不清空，也不延长原话的有效期。已发送的主动私聊可接着追问；明确换题后不再自动接旧话。可在「查阅 → 实际注入」核对来源。</p>
+<p class="feedback wide">话题接续需同时开启即时上下文、对话原文共享和同一用户共享。近期原话引用默认 30 分钟，其他成员对话 15 分钟，未参与的群消息 10 分钟。重载只恢复仍有效的本人对话，不恢复旁观消息。停用会清空即时缓存。</p>
  </section><section class="wide" data-settings="sharing"><h3 class="wide">${icon("lock-keyhole")}长期记忆跨会话共享</h3><p class="wide feedback">仅在同一人格、平台和机器人内生效。开启同一用户共享后，私聊可取本人参与的群聊和私聊记忆；群聊可取本群记忆和当前发言者自己的私聊记忆。重载恢复与双向自动补充还需要同时开启对话原文共享和即时上下文。</p>
  ${toggle("share_self", "她自己的观点")}${toggle("share_other", "同账号与受众的记忆、印象")}${toggle("share_raw", "同账号与受众的对话原文")}${toggle("share_same_user", "同一用户跨群聊与私聊共享记忆")}
  </section><section class="wide" data-settings="recall"><h3 class="wide">${icon("sliders-horizontal")}检索与上下文</h3><p class="wide feedback">控制每次回复可引用的记忆条数，以及注入上下文的字符预算。</p>
@@ -1817,7 +1819,7 @@ document.addEventListener(
         values.live_context && !state.settings.live_context &&
         !(await confirmAction(
           "开启实时跨会话上下文？",
-          "相关聊天片段会在本机内存临时留存：本人会话最多按时限保留 30 分钟，未参与的群聊最多 10 分钟；匹配片段可能随请求发给当前模型。只选最相关的一条跨会话来源，每轮最多 800 Token。其他用户私聊绝不进入群聊上下文。不会额外调用模型。",
+          `相关片段可能随请求发给当前模型。开启本人群私共享后，话题接续 ${values.live_thread_minutes || "仅近期窗口"}${values.live_thread_minutes ? " 分钟" : ""}，普通聊天最多约 ${values.live_tokens} Token，主动轮最多约 ${values.live_proactive_tokens} Token。其他用户私聊不会进入群聊。不额外调用模型。`,
           "开启",
         ))
       )

@@ -146,6 +146,7 @@ class MemoryStore(Ledger):
             ("memory_checkpoints", "failed", 0),
             ("episodes", "cid", ""),
             ("episodes", "turn_key", ""),
+            ("episodes", "parent_reply", 0),
             ("opinions", "core_policy", "auto"),
             ("opinions", "origin", "model"),
             ("opinions", "narrative", ""),
@@ -248,8 +249,9 @@ class MemoryStore(Ledger):
             cur = self.db.execute(
                 """INSERT OR IGNORE INTO episodes(
                   event_key,persona_id,persona_name,session_id,audience_key,scope,
-                  platform,user_id,bot_id,speaker_id,speaker_name,role,content,created_at,source,cid,turn_key
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  platform,user_id,bot_id,speaker_id,speaker_name,role,content,created_at,source,cid,turn_key,
+                  parent_reply
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     item["event_key"],
                     item["persona_id"],
@@ -268,6 +270,7 @@ class MemoryStore(Ledger):
                     item.get("source", "astrbot"),
                     item.get("cid", ""),
                     item.get("turn_key", ""),
+                    item.get("parent_reply", 0),
                 ),
             )
             if cur.rowcount == 0:
@@ -307,7 +310,7 @@ class MemoryStore(Ledger):
         with self._lock:
             rows = self.db.execute(
                 """SELECT id, persona_id, platform, bot_id, user_id, audience_key,
-                          session_id, cid, scope, role, turn_key, created_at, source,
+                          session_id, cid, scope, role, turn_key, created_at, source, parent_reply,
                           substr(content,1,1200) AS content
                    FROM episodes
                    WHERE id >= COALESCE((SELECT id FROM episodes

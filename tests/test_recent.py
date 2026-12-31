@@ -135,7 +135,10 @@ def test_half_hour_switch_window_is_independent_of_retention_and_link_expiry():
         for minutes in (30, 60):
             now = [1000.0]
             cache = live(now)
-            cache.configure({**LIVE_DEFAULTS, "live_user_minutes": minutes})
+            # Exercise the original half-hour handoff without rolling topics.
+            cache.configure(
+                {**LIVE_DEFAULTS, "live_user_minutes": minutes, "live_thread_minutes": 0}
+            )
             cache.remember(src, "a", "展览海报配色怎么挑", reply="青瓷绿，或者暖杏色。")
             now[0] += 1799
             cache.prune()
