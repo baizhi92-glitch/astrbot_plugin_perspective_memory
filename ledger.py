@@ -478,7 +478,11 @@ class Ledger:
                     args,
                 ):
                     previous = json.loads(row["snapshot"])
-                    if previous["status"] == "active":
+                    # The editor may restore a misattribution, but a history
+                    # query must not make it evidence about another person.
+                    if previous["status"] == "active" and not previous.get(
+                        "_wrong_speaker"
+                    ):
                         candidates[row["id"]] = {
                             **previous,
                             "history": True,

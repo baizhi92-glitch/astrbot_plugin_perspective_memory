@@ -18,6 +18,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 from . import companion_import, living_import, providers
+from .attribution import bind_speakers, mask_partner
 from .consolidation import (
     CORE_PROMPT,
     MEMORY_PROMPT,
@@ -256,7 +257,7 @@ class PerspectiveBridge:
         return result
 
 
-@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.11.2")
+@register(PLUGIN, "local", "人格记忆、多视角印象与实际注入控制台", "2.11.3")
 class PerspectiveMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
@@ -1323,9 +1324,12 @@ class PerspectiveMemoryPlugin(Star):
             if include_opinions:
                 previous.extend(self.store.review_imports(seen))
         refs = {eid for item in previous for eid in item["evidence_ids"]}
-        sources = {
-            e["id"]: boundary(e)
-            for e in self.store.evidence(list(refs), identity_only=True)
+        identities = self.store.evidence(list(refs), identity_only=True, with_names=True)
+        sources = {e["id"]: boundary(e) for e in identities}
+        authors = {
+            e["id"]: e
+            for e in identities
+            if e["role"] == "user" and e["speaker_id"] == e["user_id"]
         }
         body = " ".join(e["content"] for e in payload["episodes"])
         counts = Counter(_terms(body))
@@ -1411,6 +1415,10 @@ class PerspectiveMemoryPlugin(Star):
             compact.update(
                 {k: origin[k] for k in ("session_id", "audience_key", "partner")}
             )
+            if not item.get("import_mode"):
+                mask_partner(
+                    compact, [authors[i] for i in item["evidence_ids"] if i in authors]
+                )
             raw = originals.get(item["evidence_ids"][-1])
             if item.get("import_mode"):
                 compact["imported"] = True
@@ -1435,6 +1443,11 @@ class PerspectiveMemoryPlugin(Star):
         if len(prompt) > limit:
             raise ReflectionError("整理输入超过配置字符上限")
         return batch, prior, prompt
+
+    async def _bind_speakers(self, persona_id, batch, items):
+        if items:
+            names = await asyncio.to_thread(self.store.speaker_names, persona_id)
+            bind_speakers(items, batch, names, self._persona_prompt(persona_id))
 
     async def _reflect(self, persona_id, legacy=False):
         rows, cursor = await asyncio.to_thread(self.store.pending, persona_id, legacy)
@@ -1553,6 +1566,9 @@ class PerspectiveMemoryPlugin(Star):
                     continue
             local.append(entry)
         clean = validate(local, prior, batch)
+        await self._bind_speakers(
+            persona_id, batch, [*clean_memories, *clean, *core_reviews]
+        )
         skipped += len(local) - len(clean)
         status = f"整理完成 · 原话 {len(batch)}，记忆 {len(clean_memories)}，印象 {len(clean)}，证据或格式不合跳过 {skipped}"
         reviewed = await asyncio.to_thread(
@@ -1611,6 +1627,7 @@ class PerspectiveMemoryPlugin(Star):
                 [item for item in prior if "evidence_mode" not in item],
                 batch,
             )
+            await self._bind_speakers(persona_id, batch, clean)
             await asyncio.to_thread(
                 self.store.commit_memory_batch,
                 scope,

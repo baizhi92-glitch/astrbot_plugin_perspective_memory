@@ -501,6 +501,20 @@ class MemoryStore(Ledger):
                 )
         return result
 
+    def speaker_names(self, persona_id):
+        """Return local display names only, partitioned by platform and bot."""
+        names = {}
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT DISTINCT platform,bot_id,speaker_name FROM episodes
+                WHERE persona_id=? AND role='user' AND user_id<>'' AND speaker_id=user_id
+                AND length(speaker_name) BETWEEN 1 AND 48""",
+                (persona_id,),
+            )
+            for platform, bot, name in rows:
+                names.setdefault((platform, bot), set()).add(name.strip())
+        return names
+
     def activity(self):
         with self._lock:
             join = " AND ".join(f"e.{key}=m.{key}" for key in SCOPE)
@@ -809,13 +823,15 @@ class MemoryStore(Ledger):
             ]
 
     def evidence(
-        self, ids: list[int], *, identity_only: bool = False
+        self, ids: list[int], *, identity_only: bool = False, with_names: bool = False
     ) -> list[dict[str, Any]]:
         columns = (
             "id,persona_id,session_id,cid,platform,bot_id,user_id,audience_key,role,speaker_id,source"
             if identity_only
             else "*"
         )
+        if identity_only and with_names:
+            columns += ",speaker_name"
         rows = []
         unique = sorted(set(ids))
         with self._lock:
